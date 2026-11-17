@@ -740,22 +740,20 @@ impl Spectrum {
         cr.select_font_face("Sans", cairo::FontSlant::Normal, cairo::FontWeight::Normal);
         cr.set_font_size(9.0);
         cr.set_line_width(1.0);
-        {
-            for db in [0, 24, 48] {
-                let y = (ly + lh * db as f64 / 72.0).round() + 0.5;
-                cr.set_source_rgba(1.0, 1.0, 1.0, 0.06);
-                cr.move_to(lx, y);
-                cr.line_to(lx + lw, y);
-                let _ = cr.stroke();
-                cr.set_source_rgba(1.0, 1.0, 1.0, 0.35);
-                cr.move_to(4.0, y + 3.0);
-                let _ = cr.show_text(&if db == 0 { "0".to_string() } else { format!("-{db}") });
-            }
-            let fx = |f: f64| lx + lw * (f / F_LO).ln() / (F_HI / F_LO).ln();
+        for db in [0, 24, 48] {
+            let y = (ly + lh * db as f64 / 72.0).round() + 0.5;
+            cr.set_source_rgba(1.0, 1.0, 1.0, 0.06);
+            cr.move_to(lx, y);
+            cr.line_to(lx + lw, y);
+            let _ = cr.stroke();
             cr.set_source_rgba(1.0, 1.0, 1.0, 0.35);
-            for (f, s) in [(50.0, "50"), (100.0, "100"), (250.0, "250"), (500.0, "500"), (1000.0, "1k"), (2500.0, "2.5k"), (5000.0, "5k"), (10000.0, "10k")] {
-                text_centered(cr, fx(f), ly + lh + 10.0, s);
-            }
+            cr.move_to(4.0, y + 3.0);
+            let _ = cr.show_text(&if db == 0 { "0".to_string() } else { format!("-{db}") });
+        }
+        let fx = |f: f64| lx + lw * (f / F_LO).ln() / (F_HI / F_LO).ln();
+        cr.set_source_rgba(1.0, 1.0, 1.0, 0.35);
+        for (f, s) in [(50.0, "50"), (100.0, "100"), (250.0, "250"), (500.0, "500"), (1000.0, "1k"), (2500.0, "2.5k"), (5000.0, "5k"), (10000.0, "10k")] {
+            text_centered(cr, fx(f), ly + lh + 10.0, s);
         }
         // bars: hue runs across the frequency range and slowly cycles
         let t = self.born.elapsed().as_secs_f64();
