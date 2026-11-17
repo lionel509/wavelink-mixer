@@ -2794,17 +2794,16 @@ pub fn activate_with(app: &adw::Application, mixer: Rc<dyn Mixer>) {
     let stack = gtk::Stack::builder().transition_type(gtk::StackTransitionType::Crossfade).build();
     let spec_panel = gtk::Box::new(gtk::Orientation::Vertical, 0);
     spec_panel.add_css_class("spectrum");
+    let stems_v = stems_view::View::new();
+    spec_panel.append(&stems_v.root);
     spec_panel.append(&spectrum.area);
+    let zone = |i: usize| hex_rgb(crate::notes::COLORS[i]);
+    spectrum.set_zones(vec![(0.0, "BASS".into(), zone(1)), (250.0, "MID".into(), zone(0)), (4000.0, "HIGH".into(), zone(2))]);
     let patch_panel = gtk::Box::new(gtk::Orientation::Vertical, 0);
     patch_panel.add_css_class("spectrum");
     patch_panel.append(&patch.area);
     stack.add_titled(&spec_panel, Some("spectrum"), "Spectrum");
     stack.add_titled(&patch_panel, Some("patch"), "Patch Bay");
-    let stems_v = stems_view::View::new();
-    let stems_panel = gtk::Box::new(gtk::Orientation::Vertical, 0);
-    stems_panel.add_css_class("spectrum");
-    stems_panel.append(&stems_v.root);
-    stack.add_titled(&stems_panel, Some("stems"), "Stems");
     // System monitor: read-only health of the audio system (lives under the output strips)
     let sys_panel = gtk::Box::new(gtk::Orientation::Vertical, 6);
     sys_panel.add_css_class("syspanel");
@@ -3086,7 +3085,7 @@ restart.set_visible(mixer.locals().restart);
         // the bottom spectrum reads the bus tap's bands (no pw-record of its own)
         let src = st3.spectra.borrow().get(&format!("bus:{}", sp3.target())).cloned();
         sp3.step(dt, src.as_ref());
-        stems_view::step(&st3, dt);
+        stems_view::step(&st3, &sp3);
         glib::ControlFlow::Continue
     });
     let (st2, ww) = (st.clone(), win.downgrade());

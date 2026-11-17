@@ -1,4 +1,4 @@
-//! Stems panel: source, engine and plays pickers, three spectrum rows with piano rolls, Save MIDI.
+//! Stems controls (source, engine, plays, Save MIDI): one row on the Spectrum page; the stems' notes are overlaid on its bars.
 //! Compiled as a child of `ui` (see the #[path] mod line in ui.rs), so it can use App's private items.
 #![allow(dead_code, unused_imports, unused_variables)]
 use super::App;
@@ -47,8 +47,6 @@ pub(super) struct View {
     on: gtk::Switch,
     save: gtk::Button,
     status: gtk::Label,
-    spectra: Vec<Rc<Spectrum>>,
-    rolls: Vec<gtk::DrawingArea>,
     /// Set while the code changes widgets itself, so their handlers stay silent.
     quiet: Cell<bool>,
     /// Last shared.status text shown, so the label follows it only when it changes.
@@ -78,30 +76,7 @@ impl View {
         head.append(&save);
         head.append(&status);
 
-        let root = gtk::Box::new(Orientation::Vertical, 2);
-        root.append(&head);
-        let mut spectra = Vec::new();
-        let mut rolls = Vec::new();
-        for i in 0..3 {
-            let row = gtk::Box::new(Orientation::Horizontal, 6);
-            let name = gtk::Label::new(None);
-            name.set_markup(&format!("<span foreground=\"{}\">{}</span>", COLORS[i], STEMS[i]));
-            name.set_size_request(64, -1);
-            name.set_xalign(0.0);
-            let sp = Spectrum::new(STEMS[i]);
-            sp.set_compact(true);
-            sp.area.set_content_height(56);
-            sp.area.set_hexpand(true);
-            let roll = gtk::DrawingArea::new();
-            roll.set_content_width(260);
-            roll.set_content_height(56);
-            row.append(&name);
-            row.append(&sp.area);
-            row.append(&roll);
-            root.append(&row);
-            spectra.push(sp);
-            rolls.push(roll);
-        }
+        let root = head;
         Rc::new(View {
             root,
             source,
@@ -111,8 +86,6 @@ impl View {
             on,
             save,
             status,
-            spectra,
-            rolls,
             quiet: Cell::new(false),
             seen: RefCell::new(String::new()),
         })
@@ -123,10 +96,6 @@ impl View {
 /// the crash guard. Called once, right after the App exists.
 pub(super) fn wire(app: &Rc<App>, v: Rc<View>) {
     *app.stems.view.borrow_mut() = Some(v.clone());
-    for (i, area) in v.rolls.iter().enumerate() {
-        let sh = app.stems.shared.clone();
-        area.set_draw_func(move |_, cr, w, h| draw_roll(cr, w as f64, h as f64, &sh, i));
-    }
 
     // initial values from stems.json (nothing is written back here)
     let saved = stemcfg::load();
@@ -238,14 +207,18 @@ pub(super) fn wire(app: &Rc<App>, v: Rc<View>) {
 
 /// Visuals only. Called every frame from the window tick, which stops while the window is unseen
 /// (display asleep, minimised), so nothing that must keep running may live here: see `housekeep`.
-pub(super) fn step(app: &Rc<App>, dt: f64) {
+pub(super) fn step(app: &Rc<App>, sp: &Spectrum) {
     let Some(v) = app.stems.view.borrow().clone() else {
         return;
     };
-    for i in 0..3 {
-        v.spectra[i].step(dt, Some(&app.stems.shared.bands[i]));
-        v.rolls[i].queue_draw();
-    }
+    let now = app.stems.shared.now();
+    let tl = app.stems.shared.timeline.lock().unwrap();
+    let marks = (0..3)
+        .flat_map(|i| tl.window(i, now - 1.5, now).into_iter().filter(|n| n.pitch > 0).map(move |n| (i, n)))
+        .map(|(i, n)| (440.0 * 2f64.powf((n.pitch as f64 - 69.0) / 12.0), (1.0 - (now - n.t - n.dur) / 1.5).min(1.0), hex_rgb(COLORS[i]), n.vel as f64 / 127.0))
+        .collect();
+    drop(tl);
+    sp.set_marks(marks);
     let s = app.stems.shared.status.lock().unwrap().clone();
     if *v.seen.borrow() != s {
         *v.seen.borrow_mut() = s.clone();
@@ -479,29 +452,6 @@ fn save_midi(app: &Rc<App>, v: &View) {
         Ok(s) => v.status.set_text(&save_status(&s.path.display().to_string(), s.per_stem.iter().sum(), s.held)),
         Err(e) => v.status.set_text(&format!("save failed: {e}")),
     }
-}
-
-/// One piano-roll row: the last 4 s, a 1 px white playhead at the right edge.
-fn draw_roll(cr: &gtk::cairo::Context, w: f64, h: f64, sh: &Shared, i: usize) {
-    let now = sh.now();
-    let from = now - 4.0;
-    let (r, g, b) = hex_rgb(COLORS[i]);
-    let x = |t: f64| (t - from) / 4.0 * (w - 1.0);
-    let notes = sh.timeline.lock().unwrap().window(i, from, now);
-    for n in notes {
-        cr.set_source_rgba(r, g, b, 0.8);
-        if n.pitch == 0 {
-            cr.rectangle(x(n.t), 0.0, 2.0, h);
-        } else {
-            let bw = (n.dur / 4.0 * (w - 1.0)).max(2.0);
-            let p = ((96.0 - n.pitch as f64) / 72.0).clamp(0.0, 1.0);
-            cr.rectangle(x(n.t), p * (h - 3.0), bw, 3.0);
-        }
-        let _ = cr.fill();
-    }
-    cr.set_source_rgba(1.0, 1.0, 1.0, 1.0);
-    cr.rectangle(w - 1.0, 0.0, 1.0, h);
-    let _ = cr.fill();
 }
 
 #[cfg(test)]
