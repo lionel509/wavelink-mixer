@@ -165,13 +165,15 @@ pub struct RemoteMixer {
     fresh: RefCell<bool>,
     next: RefCell<u64>,
     mirror: RefCell<Option<PathBuf>>,
+    mac: Option<crate::console::MacHost>,
 }
 
 impl RemoteMixer {
     pub fn new(opts: crate::console::Opts) -> Rc<Self> {
         let host = crate::console::host_source(&opts);
+        let mac = host.is_some().then(crate::console::MacHost::new);
         let conn = link::connect(opts.addr.clone(), opts.token.clone(), true, host, true, || {});
-        Rc::new(Self::with_src(Src::Conn(conn)))
+        Rc::new(RemoteMixer { mac, ..Self::with_src(Src::Conn(conn)) })
     }
 
     fn with_src(src: Src) -> Self {
@@ -183,6 +185,7 @@ impl RemoteMixer {
             fresh: RefCell::new(false),
             next: RefCell::new(1),
             mirror: RefCell::new(None),
+            mac: None,
         }
     }
 
@@ -259,6 +262,9 @@ impl Mixer for RemoteMixer {
             Src::Chan(rx, _) => rx.try_iter().collect(),
         };
         let mut out = Vec::new();
+        if let Some(v) = self.mac.as_ref().and_then(|m| m.changed()) {
+            self.send(ClientMsg::HostState { volume: v.volume, mute: v.mute });
+        }
         for e in raw {
             match e {
                 link::Event::Msg(ServerMsg::Config { config }) => match serde_json::from_value::<Config>(config) {
@@ -284,6 +290,12 @@ impl Mixer for RemoteMixer {
                     Err(e) => eprintln!("wavelink: hub graph did not parse: {e}"),
                 },
                 link::Event::Msg(ServerMsg::Meters { meters: m }) => out.push(Event::Meters(m)),
+                link::Event::Msg(ServerMsg::Delta { rev, changes }) => {
+                    if let Some(mac) = &self.mac {
+                        changes.iter().for_each(|d| mac.on_delta(d));
+                    }
+                    out.push(Event::Link(link::Event::Msg(ServerMsg::Delta { rev, changes })));
+                }
                 link::Event::Msg(m @ ServerMsg::Ack { ok: false, .. }) => {
                     eprintln!("wavelink: hub refused a write: {m:?}");
                     out.push(Event::Link(link::Event::Msg(m)));

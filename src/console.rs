@@ -169,7 +169,7 @@ pub fn host_source(o: &Opts) -> Option<HostSource> {
     }))
 }
 
-fn host_id() -> String {
+pub fn host_id() -> String {
     let raw = std::process::Command::new("hostname")
         .arg("-s")
         .output()
@@ -178,6 +178,47 @@ fn host_id() -> String {
         .unwrap_or_default();
     let id = sanitize_host_id(raw.trim());
     if id.is_empty() { "mac".to_string() } else { id }
+}
+
+/// This Mac's side of the MacBook strip in the full window (#88): engine deltas go to CoreAudio, volume keys go back.
+pub struct MacHost {
+    id: String,
+    echo: RefCell<Echo>,
+    wake: mpsc::Receiver<()>,
+    _watch: Option<Watch>,
+}
+
+impl MacHost {
+    pub fn new() -> MacHost {
+        let (tx, wake) = mpsc::channel();
+        let _watch = macvol::watch(move || {
+            let _ = tx.send(());
+        });
+        MacHost { id: host_id(), echo: RefCell::new(Echo::new()), wake, _watch }
+    }
+
+    /// An engine delta for this Mac: write it to CoreAudio unless it is already there.
+    pub fn on_delta(&self, d: &Delta) {
+        let Some(cur) = macvol::read() else { return };
+        let want = match host_edit_for(d, &self.id) {
+            Some(HostEdit::Volume(volume)) => Volume { volume, ..cur },
+            Some(HostEdit::Mute(mute)) => Volume { mute, ..cur },
+            None => return,
+        };
+        if let Some(w) = self.echo.borrow_mut().on_delta(Some(cur), want) {
+            if !macvol::write(w) {
+                eprintln!("remote: CoreAudio refused volume {} mute {}", w.volume, w.mute);
+            }
+        }
+    }
+
+    /// The Mac's volume if the user (not our own write) changed it since the last call.
+    pub fn changed(&self) -> Option<Volume> {
+        if self.wake.try_iter().count() == 0 {
+            return None;
+        }
+        self.echo.borrow_mut().on_watch(macvol::read()?)
+    }
 }
 
 /// A host strip's edit, sent as `SetHostVolume` / `SetHostMute`.
@@ -202,6 +243,8 @@ pub struct HostStrip {
     pub id: String,
     scale: gtk::Scale,
     readout: gtk::Label,
+    sub: gtk::Label,
+    _vu: Rc<Vu>, // the dial draws through a weak ref: keep it alive
     mute: gtk::ToggleButton,
     quiet: Rc<Cell<bool>>,
     dragging: Rc<Cell<bool>>,
@@ -218,9 +261,15 @@ impl HostStrip {
         self.scale.set_sensitive(h.online);
         self.mute.set_sensitive(h.online);
         self.root.set_opacity(if h.online { 1.0 } else { 0.5 });
+        self.sub.set_text(host_subtitle(h));
         self.readout.set_text(&if h.online { format!("{}%", h.volume) } else { "OFFLINE".to_string() });
         self.quiet.set(false);
     }
+}
+
+/// The line under the name, like an output's device line.
+pub fn host_subtitle(h: &Host) -> &'static str {
+    if h.online { "system volume" } else { "not connected" }
 }
 
 /// Build the host strip (`.strip.bus.host`): label, 0..=100 fader with marks 0/25/50/75/100, "<n>%" readout, M toggle.
@@ -236,6 +285,11 @@ pub fn host_strip(h: &Host, on_edit: Rc<dyn Fn(HostEdit)>) -> HostStrip {
     bar.set_size_request(-1, 6);
     root.append(&bar);
     root.append(&ui::label(&h.label, "name"));
+    let sub = ui::label(host_subtitle(h), "small");
+    root.append(&sub);
+    let vu = Vu::new(100); // idle dial: the Mac sends no meters, but the strip keeps the outputs' shape
+    root.append(&vu.area);
+    root.set_size_request(130, -1);
     let scale = gtk::Scale::with_range(gtk::Orientation::Vertical, 0.0, 1.0, 0.001);
     scale.set_inverted(true);
     scale.set_draw_value(false);
@@ -269,7 +323,7 @@ pub fn host_strip(h: &Host, on_edit: Rc<dyn Fn(HostEdit)>) -> HostStrip {
             }
         });
     }
-    let hs = HostStrip { root, id: h.id.clone(), scale, readout, mute, quiet, dragging };
+    let hs = HostStrip { root, id: h.id.clone(), scale, readout, sub, _vu: vu, mute, quiet, dragging };
     hs.set(h);
     hs
 }

@@ -142,7 +142,7 @@ dropdown.instrument button { min-height: 20px; padding: 0 4px; font-size: 10px; 
 scale.vertical trough { min-width: 4px; border-radius: 2px; background: #050506; box-shadow: inset 0 1px 2px rgba(0,0,0,.9); }
 scale.vertical highlight { background: none; }
 scale.vertical slider, scale.vertical slider:hover, scale.vertical slider:active {
-  min-width: 26px; min-height: 40px; margin: -18px -11px; border-radius: 3px; border: 1px solid #000; outline: none;
+  min-width: 26px; min-height: 40px; margin: -18px -11px; border-radius: 3px; transform: none; border: 1px solid #000; outline: none;
   background-image: linear-gradient(to bottom, #4a4a50 0%, #2c2c31 18%, #3a3a40 30%, #2a2a2f 47%, #f2f2f2 47%, #f2f2f2 53%, #2a2a2f 53%, #3a3a40 70%, #2c2c31 82%, #1c1c20 100%);
   box-shadow: 0 3px 6px rgba(0,0,0,.75), inset 0 1px 0 rgba(255,255,255,.15); }
 scale marks indicator { color: #4a4a52; min-height: 1px; min-width: 6px; }
