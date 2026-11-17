@@ -508,6 +508,13 @@ fn draw_roll(cr: &gtk::cairo::Context, w: f64, h: f64, sh: &Shared, i: usize) {
 mod tests {
     use super::*;
 
+    /// #89: Stems is part of the Spectrum page, not a stack page of its own.
+    #[test]
+    fn stems_is_not_a_separate_page() {
+        let page = format!("Some(\"{}\")", "stems");
+        assert!(!include_str!("ui.rs").contains(&page), "the Stems tab came back");
+    }
+
     #[test]
     fn midi_path_format() {
         assert_eq!(
