@@ -673,7 +673,6 @@ pub struct Spectrum {
     peaks: std::cell::RefCell<Vec<(f64, f64)>>, // (level, hold time)
     target: std::cell::RefCell<String>,
     born: Instant,
-    compact: std::cell::Cell<bool>,
     /// Notes overlaid on the bars: (frequency Hz, opacity 0..1, colour, height 0..1 = velocity)
     marks: std::cell::RefCell<Vec<(f64, f64, (f64, f64, f64), f64)>>,
     /// Bars tinted by zone, (zone start Hz, name, colour), ascending
@@ -691,7 +690,6 @@ impl Spectrum {
             peaks: std::cell::RefCell::new(vec![(0.0, 0.0); BANDS]),
             target: std::cell::RefCell::new(target.to_string()),
             born: Instant::now(),
-            compact: std::cell::Cell::new(false),
             marks: std::cell::RefCell::new(Vec::new()),
             zones: std::cell::RefCell::new(Vec::new()),
         });
@@ -702,11 +700,6 @@ impl Spectrum {
             }
         });
         s
-    }
-
-    /// Compact layout for strips: no dB or Hz labels, bars use the whole area.
-    pub fn set_compact(&self, on: bool) {
-        self.compact.set(on);
     }
 
     /// Notes to draw as lines at their fundamental (redraws only when they change).
@@ -743,12 +736,11 @@ impl Spectrum {
     }
 
     fn draw(&self, cr: &cairo::Context, w: f64, h: f64) {
-        let compact = self.compact.get();
-        let (lx, ly, lw, lh) = if compact { (2.0, 2.0, w - 4.0, h - 4.0) } else { (30.0, 6.0, w - 36.0, h - 24.0) };
+        let (lx, ly, lw, lh) = (30.0, 6.0, w - 36.0, h - 24.0);
         cr.select_font_face("Sans", cairo::FontSlant::Normal, cairo::FontWeight::Normal);
         cr.set_font_size(9.0);
         cr.set_line_width(1.0);
-        if !compact {
+        {
             for db in [0, 24, 48] {
                 let y = (ly + lh * db as f64 / 72.0).round() + 0.5;
                 cr.set_source_rgba(1.0, 1.0, 1.0, 0.06);
