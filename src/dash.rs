@@ -673,7 +673,10 @@ pub struct Spectrum {
     peaks: std::cell::RefCell<Vec<(f64, f64)>>, // (level, hold time)
     target: std::cell::RefCell<String>,
     born: Instant,
-    compact: std::cell::Cell<bool>,
+    /// Notes overlaid on the bars: (frequency Hz, opacity 0..1, colour, height 0..1 = velocity)
+    marks: std::cell::RefCell<Vec<(f64, f64, (f64, f64, f64), f64)>>,
+    /// Bars tinted by zone, (zone start Hz, name, colour), ascending
+    zones: std::cell::RefCell<Vec<(f64, String, (f64, f64, f64))>>,
 }
 
 impl Spectrum {
@@ -687,7 +690,8 @@ impl Spectrum {
             peaks: std::cell::RefCell::new(vec![(0.0, 0.0); BANDS]),
             target: std::cell::RefCell::new(target.to_string()),
             born: Instant::now(),
-            compact: std::cell::Cell::new(false),
+            marks: std::cell::RefCell::new(Vec::new()),
+            zones: std::cell::RefCell::new(Vec::new()),
         });
         let w = Rc::downgrade(&s);
         area.set_draw_func(move |_, cr, wd, ht| {
@@ -698,9 +702,18 @@ impl Spectrum {
         s
     }
 
-    /// Compact layout for strips: no dB or Hz labels, bars use the whole area.
-    pub fn set_compact(&self, on: bool) {
-        self.compact.set(on);
+    /// Notes to draw as lines at their fundamental (redraws only when they change).
+    pub fn set_marks(&self, m: Vec<(f64, f64, (f64, f64, f64), f64)>) {
+        if *self.marks.borrow() != m {
+            *self.marks.borrow_mut() = m;
+            self.area.queue_draw();
+        }
+    }
+
+    /// Tint the bars by frequency zone and label each zone.
+    pub fn set_zones(&self, z: Vec<(f64, String, (f64, f64, f64))>) {
+        *self.zones.borrow_mut() = z;
+        self.area.queue_draw();
     }
 
     /// Which bus this spectrum is labelled and keyed by.
@@ -723,27 +736,24 @@ impl Spectrum {
     }
 
     fn draw(&self, cr: &cairo::Context, w: f64, h: f64) {
-        let compact = self.compact.get();
-        let (lx, ly, lw, lh) = if compact { (2.0, 2.0, w - 4.0, h - 4.0) } else { (30.0, 6.0, w - 36.0, h - 24.0) };
+        let (lx, ly, lw, lh) = (30.0, 6.0, w - 36.0, h - 24.0);
         cr.select_font_face("Sans", cairo::FontSlant::Normal, cairo::FontWeight::Normal);
         cr.set_font_size(9.0);
         cr.set_line_width(1.0);
-        if !compact {
-            for db in [0, 24, 48] {
-                let y = (ly + lh * db as f64 / 72.0).round() + 0.5;
-                cr.set_source_rgba(1.0, 1.0, 1.0, 0.06);
-                cr.move_to(lx, y);
-                cr.line_to(lx + lw, y);
-                let _ = cr.stroke();
-                cr.set_source_rgba(1.0, 1.0, 1.0, 0.35);
-                cr.move_to(4.0, y + 3.0);
-                let _ = cr.show_text(&if db == 0 { "0".to_string() } else { format!("-{db}") });
-            }
-            let fx = |f: f64| lx + lw * (f / F_LO).ln() / (F_HI / F_LO).ln();
+        for db in [0, 24, 48] {
+            let y = (ly + lh * db as f64 / 72.0).round() + 0.5;
+            cr.set_source_rgba(1.0, 1.0, 1.0, 0.06);
+            cr.move_to(lx, y);
+            cr.line_to(lx + lw, y);
+            let _ = cr.stroke();
             cr.set_source_rgba(1.0, 1.0, 1.0, 0.35);
-            for (f, s) in [(50.0, "50"), (100.0, "100"), (250.0, "250"), (500.0, "500"), (1000.0, "1k"), (2500.0, "2.5k"), (5000.0, "5k"), (10000.0, "10k")] {
-                text_centered(cr, fx(f), ly + lh + 10.0, s);
-            }
+            cr.move_to(4.0, y + 3.0);
+            let _ = cr.show_text(&if db == 0 { "0".to_string() } else { format!("-{db}") });
+        }
+        let fx = |f: f64| lx + lw * (f / F_LO).ln() / (F_HI / F_LO).ln();
+        cr.set_source_rgba(1.0, 1.0, 1.0, 0.35);
+        for (f, s) in [(50.0, "50"), (100.0, "100"), (250.0, "250"), (500.0, "500"), (1000.0, "1k"), (2500.0, "2.5k"), (5000.0, "5k"), (10000.0, "10k")] {
+            text_centered(cr, fx(f), ly + lh + 10.0, s);
         }
         // bars: hue runs across the frequency range and slowly cycles
         let t = self.born.elapsed().as_secs_f64();
@@ -751,7 +761,11 @@ impl Spectrum {
         let pk = self.peaks.borrow();
         let bw = lw / BANDS as f64;
         for i in 0..BANDS {
-            let (r, g, b) = hsv(i as f64 / BANDS as f64 * 300.0 + t * 20.0, 0.75, 0.95);
+            let centre = F_LO * (F_HI / F_LO).powf((i as f64 + 0.5) / BANDS as f64);
+            let (r, g, b) = match self.zones.borrow().iter().rev().find(|z| centre >= z.0) {
+                Some(z) => z.2,
+                None => hsv(i as f64 / BANDS as f64 * 300.0 + t * 20.0, 0.75, 0.95),
+            };
             let x = lx + i as f64 * bw;
             let bh = sh[i] * lh;
             cr.set_source_rgba(r, g, b, 0.85);
@@ -761,6 +775,30 @@ impl Spectrum {
             let py = (ly + lh - pk[i].0 * lh).min(ly + lh - 1.0);
             cr.set_source_rgba(r, g, b, 1.0);
             cr.rectangle(x, py - 1.5, (bw - 2.0).max(1.0), 1.5);
+            let _ = cr.fill();
+        }
+        drop((sh, pk));
+        let fx = |f: f64| lx + lw * (f / F_LO).ln() / (F_HI / F_LO).ln();
+        let zones = self.zones.borrow();
+        for (k, z) in zones.iter().enumerate() {
+            let x0 = fx(z.0.max(F_LO));
+            let x1 = zones.get(k + 1).map(|n| fx(n.0)).unwrap_or(lx + lw);
+            if z.0 > F_LO {
+                cr.set_source_rgba(1.0, 1.0, 1.0, 0.18);
+                cr.move_to(x0.round() + 0.5, ly);
+                cr.line_to(x0.round() + 0.5, ly + lh);
+                let _ = cr.stroke();
+            }
+            cr.set_font_size(11.0);
+            cr.set_source_rgba(z.2 .0, z.2 .1, z.2 .2, 0.9);
+            text_centered(cr, (x0 + x1) / 2.0, ly + 14.0, &z.1);
+        }
+        // notes: a line at the fundamental, as tall as its velocity
+        for &(f, a, (r, g, b), vh) in self.marks.borrow().iter().filter(|m| m.0 >= F_LO && m.0 < F_HI) {
+            let (x, top) = (fx(f), ly + lh * (1.0 - vh.clamp(0.05, 1.0)));
+            cr.set_source_rgba(r, g, b, 0.95 * a);
+            cr.rectangle(x - 1.0, top, 2.0, ly + lh - top);
+            cr.arc(x, top + 3.0, 3.0, 0.0, 2.0 * PI);
             let _ = cr.fill();
         }
     }
