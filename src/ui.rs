@@ -1713,10 +1713,8 @@ impl App {
         // moves it), the right half is the Target, the loudness he wants. Drag the right half to set it.
         let lo_t = crate::norm::TARGET_MIN_DB;
         let hi_t = crate::norm::TARGET_MAX_DB;
-        let target = Rc::new(Cell::new(self.norm.borrow().get(&id).map(|c| c.out).unwrap_or(crate::norm::TARGET_DB).clamp(lo_t, hi_t)));
         let tgt_val = label("", "small");
-        let tgt_now = tgt_val.clone();
-        tgt_val.set_label(&format!("target {:.0}", target.get()));
+        tgt_val.set_label(&format!("target {:.0}", self.norm.borrow().get(&id).map_or(crate::norm::TARGET_DB, |c| c.out)));
         fb.insert_child_after(&tgt_val, Some(&fader_rc.label));
         let cap = gtk::DrawingArea::new();
         cap.set_can_target(false);
@@ -1729,10 +1727,10 @@ impl App {
             (x + w / 2.0, y + CAP_H / 2.0, (h - CAP_H).max(1.0))
         };
         {
-            let (sc, t) = (fader_rc.scale.clone(), target.clone());
+            let (sc, w, id2) = (fader_rc.scale.clone(), Rc::downgrade(self), id.clone());
             cap.set_draw_func(move |_, cr, _, _| {
                 let (cx, top, span) = geom(&sc);
-                let frac = (t.get() - lo_t) / (hi_t - lo_t);
+                let frac = w.upgrade().map_or(0.0, |a| target_frac(a.norm.borrow().get(&id2)));
                 let yc = top + (1.0 - frac) * span;
                 let (x0, w, y0, h) = (cx + 2.0, 12.0, yc - CAP_H / 2.0, CAP_H);
                 let g = gtk::cairo::LinearGradient::new(0.0, y0, 0.0, y0 + h);
@@ -1754,10 +1752,9 @@ impl App {
         }
         // drag on the right half of the track moves the Target; the left half stays the gain fader
         let set_target = {
-            let (app, id2, val, t, cap2) = (self.clone(), id.clone(), tgt_val.clone(), target.clone(), cap.clone());
+            let (app, id2, val, cap2) = (self.clone(), id.clone(), tgt_val.clone(), cap.clone());
             Rc::new(move |v: f64| {
                 let v = ((v * 2.0).round() / 2.0).clamp(lo_t, hi_t);
-                t.set(v);
                 cap2.queue_draw();
                 if let Some(c) = app.norm.borrow_mut().get_mut(&id2) {
                     c.set_target(v);
@@ -1804,7 +1801,7 @@ impl App {
         }
         let tgt_col = (cap.clone(), tgt_val.clone(), fader_rc.scale.clone());
         if let Some(pre) = self.levels.borrow().get(&format!("pre:{id}")).cloned() {
-            let (w, id2, fw, nw) = (Rc::downgrade(self), id.clone(), Rc::downgrade(&fader_rc), tgt_now.downgrade());
+            let (w, id2, fw, nw, cw) = (Rc::downgrade(self), id.clone(), Rc::downgrade(&fader_rc), tgt_val.downgrade(), cap.downgrade());
             self.console_ticks.borrow_mut().push(Box::new(move |dt| {
                 let (Some(app), Some(f)) = (w.upgrade(), fw.upgrade()) else { return };
                 if let Some(n) = nw.upgrade() {
@@ -1815,6 +1812,10 @@ impl App {
                         }).unwrap_or_default();
                         if n.label() != t {
                             n.set_label(&t);
+                            // the cap draws the channel's target, which a remote Target may have just moved
+                            if let Some(c) = cw.upgrade() {
+                                c.queue_draw();
+                            }
                         }
                     }
                 }
@@ -3441,6 +3442,12 @@ fn spec_rows(cfg: &Config, shown: &[(String, String)], target: &str) -> Option<(
     }
     let k = rows.iter().position(|r| r.0 == target).unwrap_or(0) as u32;
     Some((rows, k))
+}
+
+/// Where the Target half of the cap sits (0 bottom, 1 top): the channel's own target, so one set elsewhere moves it too.
+fn target_frac(c: Option<&crate::norm::Channel>) -> f64 {
+    let (lo, hi) = (crate::norm::TARGET_MIN_DB, crate::norm::TARGET_MAX_DB);
+    ((c.map_or(crate::norm::TARGET_DB, |c| c.out) - lo) / (hi - lo)).clamp(0.0, 1.0)
 }
 
 /// `wavelink-mixer remote <addr>` (#44): the same mixer window, driven by the hub over the wire.
