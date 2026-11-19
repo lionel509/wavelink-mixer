@@ -622,8 +622,8 @@ pub fn screw_row() -> gtk::DrawingArea {
 
 // ---------- RGB spectrum analyser ----------
 
-const FFT_N: usize = 4096;
-pub const BANDS: usize = 72;
+const FFT_N: usize = 16384;
+pub const BANDS: usize = 432;
 const F_LO: f64 = 25.0;
 const F_HI: f64 = 18000.0;
 const RATE: f64 = 48000.0;
@@ -675,8 +675,6 @@ pub struct Spectrum {
     born: Instant,
     /// Notes overlaid on the bars: (frequency Hz, opacity 0..1, colour, height 0..1 = velocity)
     marks: std::cell::RefCell<Vec<(f64, f64, (f64, f64, f64), f64)>>,
-    /// Bars tinted by zone, (zone start Hz, name, colour), ascending
-    zones: std::cell::RefCell<Vec<(f64, String, (f64, f64, f64))>>,
 }
 
 impl Spectrum {
@@ -691,7 +689,6 @@ impl Spectrum {
             target: std::cell::RefCell::new(target.to_string()),
             born: Instant::now(),
             marks: std::cell::RefCell::new(Vec::new()),
-            zones: std::cell::RefCell::new(Vec::new()),
         });
         let w = Rc::downgrade(&s);
         area.set_draw_func(move |_, cr, wd, ht| {
@@ -708,12 +705,6 @@ impl Spectrum {
             *self.marks.borrow_mut() = m;
             self.area.queue_draw();
         }
-    }
-
-    /// Tint the bars by frequency zone and label each zone.
-    pub fn set_zones(&self, z: Vec<(f64, String, (f64, f64, f64))>) {
-        *self.zones.borrow_mut() = z;
-        self.area.queue_draw();
     }
 
     /// Which bus this spectrum is labelled and keyed by.
@@ -760,38 +751,20 @@ impl Spectrum {
         let sh = self.shown.borrow();
         let pk = self.peaks.borrow();
         let bw = lw / BANDS as f64;
+        // keep bars readable when there are hundreds of them: the gap shrinks with the bar
+        let gap = (bw * 0.25).min(2.0);
         for i in 0..BANDS {
-            let centre = F_LO * (F_HI / F_LO).powf((i as f64 + 0.5) / BANDS as f64);
-            let (r, g, b) = match self.zones.borrow().iter().rev().find(|z| centre >= z.0) {
-                Some(z) => z.2,
-                None => hsv(i as f64 / BANDS as f64 * 300.0 + t * 20.0, 0.75, 0.95),
-            };
+            let (r, g, b) = hsv(i as f64 / BANDS as f64 * 300.0 + t * 20.0, 0.75, 0.95);
             let x = lx + i as f64 * bw;
             let bh = sh[i] * lh;
             cr.set_source_rgba(r, g, b, 0.85);
-            cr.rectangle(x, ly + lh - bh, (bw - 2.0).max(1.0), bh);
+            cr.rectangle(x, ly + lh - bh, (bw - gap).max(1.0), bh);
             let _ = cr.fill();
             // peak line left behind
             let py = (ly + lh - pk[i].0 * lh).min(ly + lh - 1.0);
             cr.set_source_rgba(r, g, b, 1.0);
-            cr.rectangle(x, py - 1.5, (bw - 2.0).max(1.0), 1.5);
+            cr.rectangle(x, py - 1.5, (bw - gap).max(1.0), 1.5);
             let _ = cr.fill();
-        }
-        drop((sh, pk));
-        let fx = |f: f64| lx + lw * (f / F_LO).ln() / (F_HI / F_LO).ln();
-        let zones = self.zones.borrow();
-        for (k, z) in zones.iter().enumerate() {
-            let x0 = fx(z.0.max(F_LO));
-            let x1 = zones.get(k + 1).map(|n| fx(n.0)).unwrap_or(lx + lw);
-            if z.0 > F_LO {
-                cr.set_source_rgba(1.0, 1.0, 1.0, 0.18);
-                cr.move_to(x0.round() + 0.5, ly);
-                cr.line_to(x0.round() + 0.5, ly + lh);
-                let _ = cr.stroke();
-            }
-            cr.set_font_size(11.0);
-            cr.set_source_rgba(z.2 .0, z.2 .1, z.2 .2, 0.9);
-            text_centered(cr, (x0 + x1) / 2.0, ly + 14.0, &z.1);
         }
         // notes: a line at the fundamental, as tall as its velocity
         for &(f, a, (r, g, b), vh) in self.marks.borrow().iter().filter(|m| m.0 >= F_LO && m.0 < F_HI) {
