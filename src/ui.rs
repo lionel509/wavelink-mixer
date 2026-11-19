@@ -3492,4 +3492,14 @@ mod tests {
         assert_eq!(k2, 1, "the bus it was showing stays selected");
         assert!(spec_rows(&hub, &rows2, &rows2[1].0).is_none(), "an unchanged bus list leaves the dropdown alone");
     }
+
+    #[test]
+    fn target_cap_sits_at_the_channel_target() {
+        // a Target set elsewhere (apply_external -> set_target) must move the drawn cap too (#92 review)
+        let mut c = crate::norm::Channel::untouched(0.0);
+        c.set_target(crate::norm::TARGET_MAX_DB);
+        assert_eq!(target_frac(Some(&c)), 1.0);
+        c.set_target(crate::norm::TARGET_MIN_DB);
+        assert_eq!(target_frac(Some(&c)), 0.0);
+    }
 }
