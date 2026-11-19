@@ -3453,4 +3453,18 @@ mod tests {
         let Locals { taps, sysmon, midi, norm, leak, restart } = Locals::for_mixer(false);
         assert!(!(taps || sysmon || midi || norm || leak || restart));
     }
+
+    #[test]
+    fn spectrum_dropdown_follows_the_hub_config() {
+        // the window starts on the default buses; the hub's config (a renamed bus) arrives later (#92)
+        let d = Config::default_config();
+        let (rows, k) = spec_rows(&d, &[], "").unwrap();
+        assert_eq!((rows.len(), k), (d.buses.len(), 0));
+        let mut hub = d.clone();
+        hub.buses[1].name = "Stream Mix".into();
+        let (rows2, k2) = spec_rows(&hub, &rows, &rows[1].0).unwrap();
+        assert_eq!(rows2[1].1, "Stream Mix");
+        assert_eq!(k2, 1, "the bus it was showing stays selected");
+        assert!(spec_rows(&hub, &rows2, &rows2[1].0).is_none(), "an unchanged bus list leaves the dropdown alone");
+    }
 }

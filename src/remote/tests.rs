@@ -192,7 +192,8 @@ fn command_saves_applies_and_broadcasts() {
     let c = Config::peek(&r.cfg).unwrap();
     let game = c.inputs.iter().find(|i| i.id == "game").unwrap();
     assert!(game.normalize);
-    assert_eq!(game.norm_out, Some(-24.0));
+    // the remote target is the Target slider's field (#92), not the anchored level
+    assert_eq!(game.norm_target, Some(-24.0));
     let (ok, _, _, d) = cmd(&mut a, 4, Command::SetBusMute { bus: "b1".into(), mute: true });
     assert!(ok);
     assert_eq!(d, vec![Delta::BusMute { bus: "b1".into(), mute: true }]);

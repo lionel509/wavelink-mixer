@@ -204,3 +204,12 @@ impl Api {
 pub fn q(s: &str) -> String {
     enc(s)
 }
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn login_opens_the_browser_with_the_platform_opener() {
+        // macOS has no xdg-open (#92)
+        assert_eq!(super::OPENER, if cfg!(target_os = "macos") { "open" } else { "xdg-open" });
+    }
+}

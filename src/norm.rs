@@ -225,6 +225,9 @@ mod tests {
         assert_eq!(c.out, TARGET_MAX_DB);
         c.set_target(f64::NAN);
         assert_eq!(c.out, TARGET_MAX_DB);
+        // one range with the remote protocol (#92): a phone's lowest target is the slider's lowest too
+        c.set_target(-100.0);
+        assert_eq!(c.out, wavelink_proto::NORM_TARGET_MIN_DB);
     }
 
     #[test]
