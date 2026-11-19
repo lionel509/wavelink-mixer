@@ -39,9 +39,8 @@ pub struct Channel {
     pub fixed: bool,        // #28: `out` was set explicitly on the Target slider; his fader moves no longer re-anchor it
 }
 
-/// Range of the Target slider (#28), dBFS short-term loudness.
-pub const TARGET_MIN_DB: f64 = -45.0;
-pub const TARGET_MAX_DB: f64 = -6.0;
+/// Range of the Target slider (#28), dBFS short-term loudness: the remote protocol's, so a phone and the slider agree (#92).
+pub use wavelink_proto::{NORM_TARGET_MAX_DB as TARGET_MAX_DB, NORM_TARGET_MIN_DB as TARGET_MIN_DB};
 
 impl Channel {
     /// A channel he never touched: aims at TARGET_DB with auto's full range around 0 dB.

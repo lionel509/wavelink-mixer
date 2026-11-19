@@ -1236,6 +1236,7 @@ impl App {
                 m.normalize = b.normalize;
                 m.norm_base = b.norm_base;
                 m.norm_out = b.norm_out;
+                m.norm_target = b.norm_target;
             }
         }
         for (m, b) in masked.buses.iter_mut().zip(&before.buses) {
@@ -1261,6 +1262,12 @@ impl App {
                 if let (Some(o), Some(c)) = (n.norm_out, self.norm.borrow_mut().get_mut(&n.id)) {
                     c.out = o;
                     c.pending = false;
+                }
+            }
+            // a Target set elsewhere (a phone, the Mac window) is his explicit target here too (#92)
+            if n.norm_target != b.norm_target {
+                if let (Some(t), Some(c)) = (n.norm_target, self.norm.borrow_mut().get_mut(&n.id)) {
+                    c.set_target(t);
                 }
             }
             if n.normalize != b.normalize {
@@ -2893,9 +2900,9 @@ pub fn activate_with(app: &adw::Application, mixer: Rc<dyn Mixer>) {
         .build();
     outer.append(&split);
 
-    // RGB spectrum analyser across the bottom, tapping a chosen bus
-    let spec_buses: Vec<(String, String)> = mixer.load_cfg().buses.iter().map(|b| (names::bus(&b.id), b.name.clone())).collect();
-    let spectrum = Spectrum::new(spec_buses.first().map(|b| b.0.as_str()).unwrap_or("bus_a1"));
+    // RGB spectrum analyser across the bottom, tapping a chosen bus; the list follows the config (the tick below, #92)
+    let spec_buses: Rc<RefCell<Vec<(String, String)>>> = Rc::default();
+    let spectrum = Spectrum::new("");
     let spec_box = gtk::Box::new(gtk::Orientation::Vertical, 6);
     spec_box.set_margin_start(12);
     spec_box.set_margin_end(12);
@@ -2905,13 +2912,12 @@ pub fn activate_with(app: &adw::Application, mixer: Rc<dyn Mixer>) {
     sl.set_xalign(0.0);
     sl.set_hexpand(true);
     spec_head.append(&sl);
-    let names_: Vec<&str> = spec_buses.iter().map(|b| b.1.as_str()).collect();
-    let dd = gtk::DropDown::from_strings(&names_);
+    let dd = gtk::DropDown::from_strings(&[]);
     dd.set_tooltip_text(Some("Which output to analyse"));
     {
         let (sp, sb) = (spectrum.clone(), spec_buses.clone());
         dd.connect_selected_notify(move |d| {
-            if let Some(b) = sb.get(d.selected() as usize) {
+            if let Some(b) = sb.borrow().get(d.selected() as usize) {
                 sp.set_target(&b.0);
             }
         });
@@ -3213,7 +3219,7 @@ restart.set_visible(mixer.locals().restart);
         stems_view::step(&st3, &sp3);
         glib::ControlFlow::Continue
     });
-    let (st2, ww) = (st.clone(), win.downgrade());
+    let (st2, ww, sp2) = (st.clone(), win.downgrade(), spectrum.clone());
     let mut save_tick = 0u32;
     glib::timeout_add_local(Duration::from_millis(100), move || {
         if ww.upgrade().is_none() {
@@ -3280,6 +3286,14 @@ restart.set_visible(mixer.locals().restart);
                 st2.content.remove(&w);
             }
             st2.rebuild();
+        }
+        // bound first: the borrows must end before the dropdown is refilled
+        let spec = spec_rows(&st2.cfg.borrow(), &spec_buses.borrow(), &sp2.target());
+        if let Some((rows, k)) = spec {
+            sp2.set_target(rows.get(k as usize).map_or("", |r| r.0.as_str()));
+            *spec_buses.borrow_mut() = rows;
+            dd.set_model(Some(&gtk::StringList::new(&spec_buses.borrow().iter().map(|r| r.1.as_str()).collect::<Vec<_>>())));
+            dd.set_selected(k);
         }
         save_tick += 1;
         stems_view::housekeep(&st2, remute, save_tick % 10 == 0);
@@ -3416,6 +3430,17 @@ mod host_link_tests {
         let off = crate::remote::settings::RemoteCfg { enabled: false, ..on };
         assert_eq!(host_link_addr(&off), None);
     }
+}
+
+/// #92: the Spectrum dropdown's (bus node, name) rows for `cfg` and the row to select (the bus it shows, else the
+/// first), or None while `shown` is current. A remote window's config (the hub's) arrives after the dropdown is built.
+fn spec_rows(cfg: &Config, shown: &[(String, String)], target: &str) -> Option<(Vec<(String, String)>, u32)> {
+    let rows: Vec<(String, String)> = cfg.buses.iter().map(|b| (names::bus(&b.id), b.name.clone())).collect();
+    if rows == shown {
+        return None;
+    }
+    let k = rows.iter().position(|r| r.0 == target).unwrap_or(0) as u32;
+    Some((rows, k))
 }
 
 /// `wavelink-mixer remote <addr>` (#44): the same mixer window, driven by the hub over the wire.

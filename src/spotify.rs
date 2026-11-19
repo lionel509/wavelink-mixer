@@ -11,6 +11,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 pub const REDIRECT: &str = "http://127.0.0.1:8898/callback";
 const SCOPES: &str = "user-read-playback-state user-modify-playback-state user-read-currently-playing \
                       playlist-read-private playlist-read-collaborative user-library-read user-read-private";
+/// Opens the login page in the browser (#92: macOS has no xdg-open).
+const OPENER: &str = if cfg!(target_os = "macos") { "open" } else { "xdg-open" };
 /// Name of the librespot Connect device the mixer plays on.
 pub const DEVICE: &str = "Mixer";
 
@@ -75,7 +77,7 @@ impl Api {
             enc(client_id), enc(SCOPES), enc(REDIRECT), challenge, state
         );
         let listener = std::net::TcpListener::bind("127.0.0.1:8898").map_err(|e| format!("port 8898 busy: {e}"))?;
-        crate::pw::spawn("xdg-open", &[url.as_str()]);
+        crate::pw::spawn(OPENER, &[url.as_str()]);
         listener.set_nonblocking(false).ok();
         let deadline = SystemTime::now() + Duration::from_secs(300);
         let code = loop {
