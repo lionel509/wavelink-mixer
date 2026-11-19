@@ -3308,23 +3308,41 @@ mod tests {
     use wavelink_proto::{Level, Meters};
 
     #[test]
-    fn meters_to_levels_writes_pre_post_in_and_bus_keys() {
-        let m = Meters {
-            inputs: vec![Level { id: "spotify".into(), peak_db: -6.0, rms_db: -12.0 }],
-            buses: vec![Level { id: "b2".into(), peak_db: -3.0, rms_db: -9.0 }],
-        };
-        let got = meters_to_levels(&m);
-        assert!(got.contains(&("pre:spotify".to_string(), (-6.0f32, -12.0f32))));
-        assert!(got.contains(&("post:spotify".to_string(), (-6.0f32, -12.0f32))));
-        assert!(got.contains(&("in:spotify".to_string(), (-6.0f32, -12.0f32))));
-        assert!(got.contains(&("bus:b2".to_string(), (-3.0f32, -9.0f32))));
-        assert_eq!(got.len(), 4, "{got:?}");
+    fn hub_levels_feed_the_pre_post_and_bus_taps() {
+        let lv = |id: &str, pk: f32| Level { id: id.into(), peak_db: pk, rms_db: pk - 6.0, ..Default::default() };
+        let pid = std::process::id();
+        let m = Meters { inputs: vec![lv("spotify", -18.0)], buses: vec![lv("b2", -3.0)], pre: vec![lv("spotify", -6.0)] };
+        let got: Vec<(String, f32)> = hub_taps(&m).into_iter().map(|(k, l)| (k, l.peak_db)).collect();
+        assert!(got.contains(&(format!("meter_pre_spotify.{pid}"), -6.0)), "{got:?}");
+        assert!(got.contains(&(format!("meter_spotify.{pid}"), -18.0)), "{got:?}");
+        assert!(got.contains(&(format!("meter_bus_b2.{pid}"), -3.0)), "{got:?}");
+        assert_eq!(got.len(), 3, "{got:?}");
+        // an older hub sends no pre list: the IN tap shows the post-fader level, as before #91
+        let old = Meters { pre: vec![], ..m };
+        assert!(hub_taps(&old).iter().any(|(k, l)| *k == format!("meter_pre_spotify.{pid}") && l.peak_db == -18.0));
+    }
+
+    #[test]
+    fn remote_meter_shows_the_hubs_left_right_peaks_and_bands() {
+        let m = meter("meter_x", None, None, None, Rc::new(Cell::new(Side::Stereo)), false).unwrap();
+        let mut bands = vec![0u8; crate::dash::BANDS];
+        bands[100] = 255;
+        m.feed(&Level { id: "x".into(), peak_db: -6.0, rms_db: -12.0, lr: Some([-6.0, -20.0]), bands });
+        m.tick(0.03);
+        assert_eq!((m.last[0].get(), m.last[1].get()), (-6.0, -20.0));
+        assert_eq!(m.out.get(), (-6.0, -12.0));
+        assert_eq!(m.bands.lock().unwrap()[100], 1.0);
+        // an older hub: one peak for both sides, no bands (the bars stay as they were)
+        m.feed(&Level { id: "x".into(), peak_db: -9.0, rms_db: -15.0, ..Default::default() });
+        m.tick(0.03);
+        assert_eq!((m.last[0].get(), m.last[1].get()), (-9.0, -9.0));
+        assert_eq!(m.bands.lock().unwrap()[100], 1.0);
     }
 
     #[test]
     fn locals_gate_list_matches_the_trait() {
         // exhaustive destructuring: adding a Locals field without a gate decision fails to compile here
-        let Locals { taps, sysmon, midi, norm, leak, restart } = Locals::for_mixer(false);
-        assert!(!(taps || sysmon || midi || norm || leak || restart));
+        let Locals { taps, sysmon, midi, norm, leak } = Locals::for_mixer(false);
+        assert!(!(taps || sysmon || midi || norm || leak));
     }
 }

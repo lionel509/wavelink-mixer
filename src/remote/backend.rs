@@ -337,3 +337,48 @@ impl Backend for FakeBackend {
         Some(p::Meters { inputs: cfg.inputs.iter().map(|i| lv(&i.id)).collect(), buses: cfg.buses.iter().map(|b| lv(&b.id)).collect() })
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 0.5 s of a 1 kHz tone as pw-record's raw f32 stereo: left at `l`, right at `r`.
+    fn tone(l: f32, r: f32) -> Vec<u8> {
+        (0..24000).flat_map(|i| {
+            let s = (2.0 * std::f32::consts::PI * 1000.0 * i as f32 / 48000.0).sin();
+            [l * s, r * s].into_iter().flat_map(f32::to_le_bytes)
+        }).collect()
+    }
+
+    #[test]
+    fn tap_level_carries_bands_peaking_at_the_tone() {
+        let c = Cells::default();
+        c.read(&tone(0.5, 0.05)[..]);
+        let l = c.take("spotify");
+        assert_eq!(l.bands.len(), crate::dash::BANDS);
+        let k = (0..l.bands.len()).max_by_key(|&k| l.bands[k]).unwrap();
+        let f = 25.0 * (18000.0f64 / 25.0).powf((k as f64 + 0.5) / crate::dash::BANDS as f64);
+        assert!((f - 1000.0).abs() < 30.0, "loudest band {k} is at {f:.0} Hz");
+    }
+
+    #[test]
+    fn tap_level_keeps_left_and_right_peaks() {
+        let c = Cells::default();
+        c.read(&tone(0.5, 0.05)[..]);
+        let l = c.take("spotify");
+        let [a, b] = l.lr.unwrap();
+        assert!((a + 6.0).abs() < 0.1 && (b + 26.0).abs() < 0.1, "{a} {b}");
+        assert_eq!(l.peak_db, a);
+        assert_eq!(c.take("spotify").lr, Some([-90.0, -90.0]), "a take resets the peaks");
+    }
+
+    #[test]
+    fn hub_taps_every_input_before_and_after_its_fader() {
+        // pre = the window's IN tap (an app channel's sink monitor, or the source a device input reads)
+        let keys = tap_keys(&Config::default_config());
+        assert!(keys.contains(&("in", "spotify".into(), None)));
+        assert!(keys.contains(&("pre", "spotify".into(), Some(("ch_spotify".into(), true)))));
+        assert!(keys.contains(&("pre", "mic".into(), Some(("easyeffects_source".into(), false)))));
+        assert!(keys.contains(&("bus", "a1".into(), Some(("bus_a1".into(), true)))));
+    }
+}
