@@ -2797,8 +2797,7 @@ pub fn activate_with(app: &adw::Application, mixer: Rc<dyn Mixer>) {
     let stems_v = stems_view::View::new();
     spec_panel.append(&stems_v.root);
     spec_panel.append(&spectrum.area);
-    let zone = |i: usize| hex_rgb(crate::notes::COLORS[i]);
-    spectrum.set_zones(vec![(0.0, "BASS".into(), zone(1)), (250.0, "MID".into(), zone(0)), (4000.0, "HIGH".into(), zone(2))]);
+    // bars stay RGB like bazzite's; the note lines carry the stem colours
     let patch_panel = gtk::Box::new(gtk::Orientation::Vertical, 0);
     patch_panel.add_css_class("spectrum");
     patch_panel.append(&patch.area);
