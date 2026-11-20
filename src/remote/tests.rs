@@ -1067,3 +1067,58 @@ fn restart_message_reaches_the_backend() {
     }
     assert_eq!(*r.fake.restarts.lock().unwrap(), [true]);
 }
+
+/// Spotify with N on and Target -30 dBFS: the fake's pre-fader level (-20) is 10 dB too loud.
+fn norm_rig(tag: &str) -> Rig {
+    rig_with(tag, |c| {
+        let i = c.inputs.iter_mut().find(|i| i.id == "spotify").unwrap();
+        i.normalize = true;
+        i.norm_target = Some(-30.0);
+    })
+}
+
+#[test]
+fn hub_normalizes_with_no_window_connected() {
+    // #93: nobody connected, N on: the hub turns the input down toward its Target by itself
+    let r = norm_rig("hubnorm");
+    let spotify = || Config::peek(&r.cfg).unwrap().inputs.into_iter().find(|i| i.id == "spotify").unwrap();
+    let t0 = Instant::now();
+    while spotify().gain_db > -1.0 && t0.elapsed() < Duration::from_secs(3) {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(spotify().gain_db <= -1.0, "gain {}", spotify().gain_db);
+    assert!(r.fake.applied.lock().unwrap().iter().any(|c| matches!(c, Command::SetInputGain { input, db } if input == "spotify" && *db < 0.0)), "the live strip follows");
+    // his move wins: auto holds off and keeps his position
+    let (mut ws, _) = join(&r);
+    assert!(cmd(&mut ws, 1, Command::SetInputGain { input: "spotify".into(), db: -3.0 }).0);
+    std::thread::sleep(Duration::from_secs(1));
+    let s = spotify();
+    assert_eq!((s.gain_db, s.norm_base), (-3.0, Some(-3.0)));
+}
+
+#[test]
+fn hub_meter_frames_carry_the_normalizer_loudness() {
+    // #93: a window or phone shows the hub's "now" (its loudness), only for inputs with N on
+    let r = norm_rig("hubnow");
+    let (mut a, _) = join(&r);
+    send(&mut a, &ClientMsg::Subscribe { meters: true });
+    let now = |m: &Meters, id: &str| m.pre.iter().find(|l| l.id == id).map(|l| serde_json::to_value(l).unwrap()["now_db"].as_f64());
+    let t0 = Instant::now();
+    let got = loop {
+        match recv(&mut a) {
+            Some(ServerMsg::Meters { meters }) if now(&meters, "spotify").flatten().is_some() => break Some(meters),
+            Some(_) if t0.elapsed() < Duration::from_secs(3) => continue,
+            _ => break None,
+        }
+    };
+    let m = got.expect("a meter frame with the normalizer's loudness");
+    assert!((now(&m, "spotify").flatten().unwrap() + 20.0).abs() < 0.5, "{:?}", now(&m, "spotify"));
+    assert_eq!(now(&m, "mic"), Some(None), "N off: no loudness");
+}
+
+#[test]
+fn hub_marks_that_it_normalizes_next_to_the_config() {
+    // the bazzite window sees this file and leaves N to the engine: one normalizer at a time (#93)
+    let r = rig("normflag");
+    assert!(r.cfg.with_file_name("engine-norm").exists());
+}
