@@ -139,7 +139,9 @@ impl Backend for PwBackend {
     }
 
     fn restart(&self, full: bool) {
-        // the hub is the engine: systemd kills this child with it, but the restart job it queued still runs
+        // the hub is the engine: systemd kills this child with it, but the restart job it queued still runs.
+        // ponytail: if the engine unit is PartOf pipewire, a full restart's second line never runs (the shell
+        // dies with the first); run it under `systemd-run --user` if wavelink-personal must restart too
         if let Ok(mut c) = crate::engine::restart(full) {
             std::thread::spawn(move || c.wait());
         }
