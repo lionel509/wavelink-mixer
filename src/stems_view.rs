@@ -502,4 +502,42 @@ mod tests {
         assert_eq!(saved.source, "ch_x");
         assert_eq!(saved.plays, Plays::Stems);
     }
+
+    /// #94: a hub frame becomes this window's timeline, clock and status, which `step` draws as it does locally.
+    #[test]
+    fn hub_frame_fills_the_overlay_timeline() {
+        let sh = Shared::new();
+        mirror(&sh, 10.0, "live".into(), serde_json::json!([[], [{"t": 9.5, "dur": 1.0, "pitch": 33, "vel": 100}], []]));
+        assert_eq!((sh.now(), sh.status.lock().unwrap().as_str()), (10.0, "live"));
+        assert_eq!(sh.timeline.lock().unwrap().window(1, 8.5, 10.0).iter().map(|n| n.pitch).collect::<Vec<_>>(), [33]);
+        mirror(&sh, 11.0, "live".into(), serde_json::json!([[], [], []]));
+        assert!(sh.timeline.lock().unwrap().window(1, 0.0, 11.0).is_empty(), "the last frame's notes stayed");
+    }
+
+    /// #94: Save MIDI on the Mac writes the hub's notes with the one Save writer; a failed write keeps them for the next.
+    #[test]
+    fn hub_notes_save_to_a_mid_on_this_side() {
+        let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let home = std::env::temp_dir().join(format!("wl-hubsave-test-{}-{nanos}", std::process::id()));
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::write(home.join("Music"), b"not a folder").unwrap();
+        let pending = std::sync::Mutex::new(crate::notes::Timeline::new());
+        let notes = serde_json::json!([[], [{"t": 1.0, "dur": 0.5, "pitch": 33, "vel": 100}], [{"t": 1.0, "dur": 0.5, "pitch": 60, "vel": 90}]]);
+        assert!(save_hub_notes(&pending, notes, &home, "spotify").is_err());
+        std::fs::remove_file(home.join("Music")).unwrap();
+        let s = save_hub_notes(&pending, serde_json::json!([[], [], []]), &home, "spotify").unwrap();
+        assert_eq!(s.per_stem, [0, 1, 1], "the failed save's notes were lost");
+        let n = |pitch, vel| crate::notes::Note { t: 1.0, dur: 0.5, pitch, vel };
+        assert_eq!(std::fs::read(&s.path).unwrap(), crate::notes::midi_bytes(&[vec![], vec![n(33, 100)], vec![n(60, 90)]]));
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    /// #94/#54: an older hub answers the Stems messages with serde's unknown-variant error.
+    #[test]
+    fn an_old_hub_refusing_stems_is_recognised() {
+        let old = "bad message: unknown variant `stems`, expected one of `hello`, `command`, `subscribe`, `ping`, `unlock`, `host_state`, `save_config`, `pw`, `restart` at line 1 column 14";
+        assert!(hub_lacks_stems(old));
+        assert!(hub_lacks_stems("bad message: unknown variant `stems_save`, expected one of `hello`"));
+        assert!(!hub_lacks_stems("bad message: missing field `id`"));
+    }
 }
