@@ -981,6 +981,17 @@ mod tests {
     use super::*;
 
     #[test]
+    fn hub_restart_runs_outside_the_engine_unit() {
+        // the hub is wavelink-engine.service: as its plain child the script dies with it mid-way (#91 review)
+        let hub = restart_cmd(true, true);
+        assert_eq!(hub.get_program(), "systemd-run");
+        let args: Vec<String> = hub.get_args().map(|a| a.to_string_lossy().into_owned()).collect();
+        assert_eq!(args[..4], ["--user", "--collect", "--quiet", "timeout"]);
+        assert!(args.last().unwrap().contains("wavelink-personal.service"), "{args:?}");
+        assert_eq!(restart_cmd(true, false).get_program(), "timeout", "the window's own button runs it directly");
+    }
+
+    #[test]
     fn picks_tell_same_named_apps_apart_and_skip_streams_already_there() {
         let node = |id, serial, name: &str, class: &str, bin: &str| crate::pw::Node { id, serial, name: name.into(), class: class.into(), app: "WEBRTC VoiceEngine".into(), bin: bin.into(), ..Default::default() };
         let mut g = Graph::default();
