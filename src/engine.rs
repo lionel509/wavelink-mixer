@@ -768,6 +768,19 @@ fn spawn_piano() -> Option<(Child, std::process::ChildStdin)> {
     Some((child, stdin))
 }
 
+/// Restart the mixer engine (`full`: the whole PipeWire stack and the engine), as the Restart audio button does;
+/// the hub runs it for a remote window (#91). If PipeWire itself is unresponsive, an engine restart escalates to full.
+pub fn restart(full: bool) -> std::io::Result<Child> {
+    let full_cmd = "systemctl --user restart pipewire.service pipewire-pulse.service wireplumber.service; \
+                    systemctl --user restart wavelink-engine.service wavelink-personal.service";
+    let script = if full {
+        full_cmd.to_string()
+    } else {
+        format!("if timeout 3 pw-cli info 0 >/dev/null 2>&1; then systemctl --user restart wavelink-engine.service; else {full_cmd}; fi")
+    };
+    Command::new("timeout").args(["60", "sh", "-c", &script]).stdout(Stdio::null()).stderr(Stdio::null()).spawn()
+}
+
 pub fn run() {
     let conf_dir = crate::config::glib_home().join(".local/state/wavelink-mixer");
     let _ = std::fs::create_dir_all(&conf_dir);

@@ -15,6 +15,8 @@ pub enum Event {
     Graph(Graph),
     Config,
     Meters(Meters),
+    /// The hub's sysmon stats for the SYSTEM panel (#91).
+    Stats(crate::sysmon::Stats),
     Link(link::Event),
 }
 
@@ -26,12 +28,11 @@ pub struct Locals {
     pub midi: bool,
     pub norm: bool,
     pub leak: bool,
-    pub restart: bool,
 }
 
 impl Locals {
     pub fn for_mixer(local: bool) -> Locals {
-        Locals { taps: local, sysmon: local, midi: local, norm: local, leak: local, restart: local }
+        Locals { taps: local, sysmon: local, midi: local, norm: local, leak: local }
     }
 }
 
@@ -290,6 +291,10 @@ impl Mixer for RemoteMixer {
                     Err(e) => eprintln!("wavelink: hub graph did not parse: {e}"),
                 },
                 link::Event::Msg(ServerMsg::Meters { meters: m }) => out.push(Event::Meters(m)),
+                link::Event::Msg(ServerMsg::Stats { stats }) => match serde_json::from_value(stats) {
+                    Ok(s) => out.push(Event::Stats(s)),
+                    Err(e) => eprintln!("wavelink: hub stats did not parse: {e}"),
+                },
                 link::Event::Msg(ServerMsg::Delta { rev, changes }) => {
                     if let Some(mac) = &self.mac {
                         changes.iter().for_each(|d| mac.on_delta(d));

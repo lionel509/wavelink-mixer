@@ -123,7 +123,7 @@ fn server_messages_round_trip() {
     rt_server(ServerMsg::Ack { id: 3, ok: true, error: None, note: Some("capped".into()) });
     rt_server(ServerMsg::Ack { id: 4, ok: false, error: Some("unknown bus 'zz'".into()), note: None });
     rt_server(ServerMsg::Meters {
-        meters: Meters { inputs: vec![Level { id: "spotify".into(), peak_db: -3.5, rms_db: -18.0 }], buses: vec![] },
+        meters: Meters { inputs: vec![Level { id: "spotify".into(), peak_db: -3.5, rms_db: -18.0, ..Default::default() }], buses: vec![], pre: vec![] },
     });
     rt_server(ServerMsg::Pong { t: 5 });
 }

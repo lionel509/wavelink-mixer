@@ -11,7 +11,7 @@ pub const RSS_GROW_KB: u64 = 65_536;
 pub const FD_GROW: u64 = 32;
 pub const THREAD_GROW: u64 = 16;
 
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct ProcStats {
     pub rss_kb: u64,
     pub fds: u64,

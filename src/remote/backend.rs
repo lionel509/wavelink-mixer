@@ -1,8 +1,8 @@
 //! The "apply to the live graph" layer behind a trait, so the server runs in tests without PipeWire.
-use crate::config::{db_to_vol, names, Config};
+use crate::config::{db_to_vol, names, Config, InputKind};
 use crate::pw::{self, Graph};
 use std::collections::HashMap;
-use std::io::Read as _;
+use std::io::Read;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -30,17 +30,25 @@ pub trait Backend: Send + Sync + 'static {
     fn refresh_graph(&self) {}
     /// Apply a live write that is not a bus volume/mute (those go through `apply`).
     fn pw(&self, _cmd: &p::PwCmd) {}
+    /// Newest `sysmon::Stats` (as JSON) for full windows' SYSTEM panel, None when nothing new. Polled every
+    /// 500 ms; `want` false (no full window left) stops the monitor.
+    fn stats(&self, _want: bool) -> Option<serde_json::Value> {
+        None
+    }
+    /// Restart the engine (`full`: PipeWire too) for a remote window's Restart audio button.
+    fn restart(&self, _full: bool) {}
 }
 
 /// The real thing: wpctl/pw-cli on the same nodes the GUI drives, meters from pw-record taps.
 pub struct PwBackend {
     graph: Mutex<(Instant, Option<Graph>)>,
     taps: Mutex<Taps>,
+    stats: Mutex<Option<std::sync::mpsc::Receiver<crate::sysmon::Stats>>>,
 }
 
 impl Default for PwBackend {
     fn default() -> Self {
-        PwBackend { graph: Mutex::new((Instant::now() - Duration::from_secs(60), None)), taps: Mutex::new(Taps::default()) }
+        PwBackend { graph: Mutex::new((Instant::now() - Duration::from_secs(60), None)), taps: Mutex::new(Taps::default()), stats: Mutex::new(None) }
     }
 }
 
@@ -116,6 +124,27 @@ impl Backend for PwBackend {
         self.node(node).is_some_and(|(_, raop)| raop)
     }
 
+    fn stats(&self, want: bool) -> Option<serde_json::Value> {
+        let mut rx = self.stats.lock().unwrap_or_else(|e| e.into_inner());
+        if !want {
+            *rx = None; // the monitor thread ends at its next send
+            return None;
+        }
+        let rx = rx.get_or_insert_with(|| {
+            let (tx, rx) = std::sync::mpsc::channel();
+            crate::sysmon::spawn(tx);
+            rx
+        });
+        rx.try_iter().last().and_then(|s| serde_json::to_value(s).ok())
+    }
+
+    fn restart(&self, full: bool) {
+        // the hub is the engine: systemd kills this child with it, but the restart job it queued still runs
+        if let Ok(mut c) = crate::engine::restart(full) {
+            std::thread::spawn(move || c.wait());
+        }
+    }
+
     fn apply(&self, cfg: &Config, cmd: &p::Command) {
         match cmd {
             // scaffold (U2 todo): host commands bypass the graph backend
@@ -167,15 +196,12 @@ impl Backend for PwBackend {
             t.stop();
             return None;
         }
-        let keys: Vec<(String, bool)> =
-            cfg.inputs.iter().map(|i| (i.id.clone(), false)).chain(cfg.buses.iter().map(|b| (b.id.clone(), true))).collect();
+        let keys = tap_keys(cfg);
         if t.keys != keys {
             t.stop();
-            for (id, is_bus) in &keys {
-                if let Some(tap) = Tap::spawn(id, *is_bus) {
-                    t.taps.insert((id.clone(), *is_bus), tap);
-                }
-            }
+            t.taps = keys.iter().filter_map(|k| Some((k.0, k.1.clone(), Tap::spawn(k)?))).collect();
+            // the hub's own leak watch (its stats, #91) expects these pw-record children
+            crate::leak::EXPECTED_TAPS.store(t.taps.len() as u64, Ordering::Relaxed);
             t.keys = keys;
             t.linked = None;
         }
@@ -183,8 +209,8 @@ impl Backend for PwBackend {
         if t.linked.map(|l| l.elapsed() > Duration::from_secs(2)).unwrap_or(true) {
             t.linked = Some(Instant::now());
             if let Some(g) = self.graph() {
-                for ((id, is_bus), tap) in t.taps.iter() {
-                    if !*is_bus {
+                for (kind, id, tap) in t.taps.iter() {
+                    if *kind == "in" {
                         let s = names::strip(id);
                         if g.has(&s) && g.has(&tap.node) && !g.linked(&s, &tap.node) {
                             let (o, i) = (s.clone(), tap.node.clone());
@@ -195,23 +221,40 @@ impl Backend for PwBackend {
             }
         }
         let mut m = p::Meters::default();
-        for ((id, is_bus), tap) in t.taps.iter() {
-            let (pk, rms) = tap.take();
-            let l = p::Level { id: id.clone(), peak_db: pk as f32, rms_db: rms as f32 };
-            if *is_bus {
-                m.buses.push(l);
-            } else {
-                m.inputs.push(l);
+        for (kind, id, tap) in t.taps.iter() {
+            let l = tap.cells.take(id);
+            match *kind {
+                "bus" => m.buses.push(l),
+                "pre" => m.pre.push(l),
+                _ => m.inputs.push(l),
             }
         }
         Some(m)
     }
 }
 
+/// One hub tap: (kind, id, pw-record target node and whether it is a sink's monitor). Kinds: "in" = the strip
+/// after its fader (linked by hand), "pre" = what the input receives (the window's IN tap), "bus" = a bus.
+type TapKey = (&'static str, String, Option<(String, bool)>);
+
+fn tap_keys(cfg: &Config) -> Vec<TapKey> {
+    let mut k = vec![];
+    for i in &cfg.inputs {
+        let pre = match &i.kind {
+            InputKind::Virtual => (names::ch(&i.id), true),
+            InputKind::Source { target } => (target.clone(), false),
+        };
+        k.push(("in", i.id.clone(), None));
+        k.push(("pre", i.id.clone(), Some(pre)));
+    }
+    k.extend(cfg.buses.iter().map(|b| ("bus", b.id.clone(), Some((names::bus(&b.id), true)))));
+    k
+}
+
 #[derive(Default)]
 struct Taps {
-    keys: Vec<(String, bool)>,
-    taps: HashMap<(String, bool), Tap>,
+    keys: Vec<TapKey>,
+    taps: Vec<(&'static str, String, Tap)>,
     linked: Option<Instant>,
 }
 
@@ -219,16 +262,70 @@ impl Taps {
     fn stop(&mut self) {
         self.taps.clear(); // Drop kills each pw-record
         self.keys.clear();
+        crate::leak::EXPECTED_TAPS.store(0, Ordering::Relaxed);
     }
 }
 
-/// A pw-record child (raw f32 stereo on stdout) and the peak/power accumulated since the last take.
+/// A pw-record child (raw f32 stereo on stdout) and what it measured since the last take.
 /// Named `wlremote_*` so the GUI's leak watch (which counts `meter_*` taps) never mistakes it for its own.
 struct Tap {
     child: std::process::Child,
     node: String,
-    peak: Arc<AtomicU64>,
-    acc: Arc<Mutex<(f64, u64)>>,
+    cells: Arc<Cells>,
+}
+
+/// Per-channel peaks (linear), power sum and sample count since the last take, and the newest spectrum.
+#[derive(Default)]
+struct Cells {
+    peak: [AtomicU64; 2],
+    acc: Mutex<(f64, u64)>,
+    bands: Mutex<Vec<f32>>,
+}
+
+impl Cells {
+    /// Raw f32 stereo until EOF.
+    fn read(&self, mut out: impl Read) {
+        let (mut buf, mut carry, mut fft) = (vec![0u8; 8 * 1920], Vec::<u8>::new(), crate::dash::Fft::new());
+        while let Ok(n) = out.read(&mut buf) {
+            if n == 0 {
+                break;
+            }
+            carry.extend_from_slice(&buf[..n]);
+            let frames = carry.len() / 8;
+            let (mut mx, mut sq) = ([0.0f64; 2], 0.0f64);
+            for f in carry[..frames * 8].chunks_exact(8) {
+                let x = [0, 4].map(|o| f32::from_le_bytes([f[o], f[o + 1], f[o + 2], f[o + 3]]));
+                fft.push(x[0], x[1]);
+                for c in 0..2 {
+                    mx[c] = mx[c].max(x[c].abs() as f64);
+                    sq += x[c] as f64 * x[c] as f64;
+                }
+            }
+            carry.drain(..frames * 8);
+            for c in 0..2 {
+                if mx[c] > f64::from_bits(self.peak[c].load(Ordering::Relaxed)) {
+                    self.peak[c].store(mx[c].to_bits(), Ordering::Relaxed);
+                }
+            }
+            if let Some(b) = fft.take() {
+                *self.bands.lock().unwrap_or_else(|e| e.into_inner()) = b;
+            }
+            let mut a = self.acc.lock().unwrap_or_else(|e| e.into_inner());
+            a.0 += sq;
+            a.1 += 2 * frames as u64;
+        }
+    }
+
+    /// The level since the last call (-90 dBFS for silence), bands as 0..=255.
+    fn take(&self, id: &str) -> p::Level {
+        let db = |x: f64| if x > 0.0 { (20.0 * x.log10()).max(-90.0) } else { -90.0 };
+        let lr = self.peak.each_ref().map(|pk| db(f64::from_bits(pk.swap(0f64.to_bits(), Ordering::Relaxed))) as f32);
+        let mut a = self.acc.lock().unwrap_or_else(|e| e.into_inner());
+        let rms = if a.1 > 0 { (a.0 / a.1 as f64).sqrt() } else { 0.0 };
+        *a = (0.0, 0);
+        let bands = self.bands.lock().unwrap_or_else(|e| e.into_inner()).iter().map(|b| (b * 255.0).round() as u8).collect();
+        p::Level { id: id.into(), peak_db: lr[0].max(lr[1]), rms_db: db(rms) as f32, lr: Some(lr), bands }
+    }
 }
 
 impl Drop for Tap {
@@ -239,15 +336,18 @@ impl Drop for Tap {
 }
 
 impl Tap {
-    fn spawn(id: &str, is_bus: bool) -> Option<Tap> {
-        let node = format!("wlremote_{}_{id}.{}", if is_bus { "bus" } else { "in" }, std::process::id());
+    fn spawn((kind, id, target): &TapKey) -> Option<Tap> {
+        let node = format!("wlremote_{kind}_{id}.{}", std::process::id());
         let mut props = format!("node.name={node} node.passive=true media.class=Stream/Input/Audio");
         let mut args: Vec<String> = vec![];
-        if is_bus {
-            props.push_str(" stream.capture.sink=true");
-            args.extend(["--target".into(), names::bus(id)]);
-        } else {
-            props.push_str(" node.autoconnect=false");
+        match target {
+            Some((t, sink)) => {
+                if *sink {
+                    props.push_str(" stream.capture.sink=true");
+                }
+                args.extend(["--target".into(), t.clone()]);
+            }
+            None => props.push_str(" node.autoconnect=false"),
         }
         args.extend(
             ["-P", &format!("{{ {props} }}"), "--format", "f32", "--rate", "48000", "--channels", "2", "--latency", "40ms", "--raw", "-"].map(String::from),
@@ -256,45 +356,11 @@ impl Tap {
         // spawned from the server's long-lived meter thread: PDEATHSIG fires when that thread dies
         pw::die_with_parent(&mut cmd);
         let mut child = cmd.args(&args).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::null()).spawn().ok()?;
-        let mut out = child.stdout.take()?;
-        let peak = Arc::new(AtomicU64::new(0f64.to_bits()));
-        let acc = Arc::new(Mutex::new((0.0f64, 0u64)));
-        let (pk, ac) = (peak.clone(), acc.clone());
-        std::thread::spawn(move || {
-            let mut buf = vec![0u8; 8 * 1920];
-            let mut carry: Vec<u8> = vec![];
-            while let Ok(n) = out.read(&mut buf) {
-                if n == 0 {
-                    break;
-                }
-                carry.extend_from_slice(&buf[..n]);
-                let samples = carry.len() / 4;
-                let (mut mx, mut sq) = (0.0f64, 0.0f64);
-                for s in 0..samples {
-                    let x = f32::from_le_bytes([carry[s * 4], carry[s * 4 + 1], carry[s * 4 + 2], carry[s * 4 + 3]]) as f64;
-                    mx = mx.max(x.abs());
-                    sq += x * x;
-                }
-                carry.drain(..samples * 4);
-                if mx > f64::from_bits(pk.load(Ordering::Relaxed)) {
-                    pk.store(mx.to_bits(), Ordering::Relaxed);
-                }
-                let mut a = ac.lock().unwrap_or_else(|e| e.into_inner());
-                a.0 += sq;
-                a.1 += samples as u64;
-            }
-        });
-        Some(Tap { child, node, peak, acc })
-    }
-
-    /// (peak dBFS, rms dBFS) since the last call; -90 for silence.
-    fn take(&self) -> (f64, f64) {
-        let db = |x: f64| if x > 0.0 { (20.0 * x.log10()).max(-90.0) } else { -90.0 };
-        let pk = f64::from_bits(self.peak.swap(0f64.to_bits(), Ordering::Relaxed));
-        let mut a = self.acc.lock().unwrap_or_else(|e| e.into_inner());
-        let rms = if a.1 > 0 { (a.0 / a.1 as f64).sqrt() } else { 0.0 };
-        *a = (0.0, 0);
-        (db(pk), db(rms))
+        let out = child.stdout.take()?;
+        let cells = Arc::new(Cells::default());
+        let c = cells.clone();
+        std::thread::spawn(move || c.read(out));
+        Some(Tap { child, node, cells })
     }
 }
 
@@ -309,6 +375,8 @@ pub struct FakeBackend {
     pub graph: Mutex<Option<pw::GraphWire>>,
     pub bus_nodes: Mutex<HashMap<u64, String>>,
     pub pw_log: Mutex<Vec<p::PwCmd>>,
+    pub stats: Mutex<Option<serde_json::Value>>,
+    pub restarts: Mutex<Vec<bool>>,
 }
 
 impl Backend for FakeBackend {
@@ -320,6 +388,12 @@ impl Backend for FakeBackend {
     }
     fn pw(&self, cmd: &p::PwCmd) {
         self.pw_log.lock().unwrap().push(cmd.clone());
+    }
+    fn stats(&self, want: bool) -> Option<serde_json::Value> {
+        self.stats.lock().unwrap().clone().filter(|_| want)
+    }
+    fn restart(&self, full: bool) {
+        self.restarts.lock().unwrap().push(full);
     }
     fn node_is_raop(&self, node: &str) -> bool {
         self.raop_nodes.lock().unwrap().iter().any(|n| n == node)
@@ -333,8 +407,8 @@ impl Backend for FakeBackend {
             return None;
         }
         let n = self.meter_calls.fetch_add(1, Ordering::SeqCst);
-        let lv = |id: &str| p::Level { id: id.into(), peak_db: -6.0 - (n % 10) as f32, rms_db: -20.0 };
-        Some(p::Meters { inputs: cfg.inputs.iter().map(|i| lv(&i.id)).collect(), buses: cfg.buses.iter().map(|b| lv(&b.id)).collect() })
+        let lv = |id: &str| p::Level { id: id.into(), peak_db: -6.0 - (n % 10) as f32, rms_db: -20.0, ..Default::default() };
+        Some(p::Meters { inputs: cfg.inputs.iter().map(|i| lv(&i.id)).collect(), buses: cfg.buses.iter().map(|b| lv(&b.id)).collect(), pre: vec![] })
     }
 }
 

@@ -1042,8 +1042,15 @@ fn full_window_gets_hub_stats_and_a_plain_client_does_not() {
     let mut f = connect(&r);
     hello_full(&mut f);
     let (mut p, _) = join(&r);
-    let got = collect(&mut f, Duration::from_millis(1200));
-    assert!(got.iter().any(|m| matches!(m, ServerMsg::Stats { stats } if stats["cpu"] == 4.0)), "{got:?}");
+    let t0 = Instant::now();
+    let got = loop {
+        match recv(&mut f) {
+            Some(ServerMsg::Stats { stats }) => break Some(stats),
+            Some(_) if t0.elapsed() < Duration::from_secs(3) => continue,
+            _ => break None,
+        }
+    };
+    assert_eq!(got.map(|s| s["cpu"].clone()), Some(serde_json::json!(4.0)));
     let plain = collect(&mut p, Duration::from_millis(200));
     assert!(!plain.iter().any(|m| matches!(m, ServerMsg::Stats { .. })), "{plain:?}");
 }
