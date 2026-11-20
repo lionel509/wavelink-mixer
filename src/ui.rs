@@ -145,6 +145,9 @@ scale.vertical slider, scale.vertical slider:hover, scale.vertical slider:active
   min-width: 26px; min-height: 40px; margin: -18px -11px; border-radius: 3px; transform: none; border: 1px solid #000; outline: none;
   background-image: linear-gradient(to bottom, #4a4a50 0%, #2c2c31 18%, #3a3a40 30%, #2a2a2f 47%, #f2f2f2 47%, #f2f2f2 53%, #2a2a2f 53%, #3a3a40 70%, #2c2c31 82%, #1c1c20 100%);
   box-shadow: 0 3px 6px rgba(0,0,0,.75), inset 0 1px 0 rgba(255,255,255,.15); }
+/* #28 split cap: with N on the gain cap is the left half; the Target half is drawn on the right */
+scale.vertical.split slider, scale.vertical.split slider:hover, scale.vertical.split slider:active {
+  min-width: 12px; margin: -18px 2px -18px -11px; border-radius: 3px 0 0 3px; }
 scale marks indicator { color: #4a4a52; min-height: 1px; min-width: 6px; }
 scale marks label { font-size: 9px; color: #6a6a72; font-feature-settings: "tnum"; }
 "#;
@@ -157,6 +160,8 @@ struct Fader {
     mute: Option<gtk::ToggleButton>,
     /// row holding M (strips add S next to it)
     btns: gtk::Box,
+    /// overlay on the fader; #28 draws the Target half of the split cap on it when N is on
+    ov: gtk::Overlay,
     updating: Cell<bool>,
     busy: Cell<u32>,
     /// true while auto-normalize moves the slider (its moves are not his, so they are not saved at once)
@@ -1235,6 +1240,7 @@ impl App {
                 m.normalize = b.normalize;
                 m.norm_base = b.norm_base;
                 m.norm_out = b.norm_out;
+                m.norm_target = b.norm_target;
             }
         }
         for (m, b) in masked.buses.iter_mut().zip(&before.buses) {
@@ -1260,6 +1266,12 @@ impl App {
                 if let (Some(o), Some(c)) = (n.norm_out, self.norm.borrow_mut().get_mut(&n.id)) {
                     c.out = o;
                     c.pending = false;
+                }
+            }
+            // a Target set elsewhere (a phone, the Mac window) is his explicit target here too (#92)
+            if n.norm_target != b.norm_target {
+                if let (Some(t), Some(c)) = (n.norm_target, self.norm.borrow_mut().get_mut(&n.id)) {
+                    c.set_target(t);
                 }
             }
             if n.normalize != b.normalize {
@@ -1413,7 +1425,11 @@ impl App {
             m.set_tooltip_text(Some("Mute"));
             m
         });
-        b.append(&scale);
+        // the fader sits in a row so normalize can split it into two halves (#28)
+        let ov = gtk::Overlay::new();
+        ov.set_vexpand(true);
+        ov.set_child(Some(&scale));
+        b.append(&ov);
         b.append(&lab);
         let btns = gtk::Box::new(gtk::Orientation::Horizontal, 4);
         btns.set_halign(gtk::Align::Center);
@@ -1421,7 +1437,7 @@ impl App {
         if let Some(m) = &mute {
             btns.append(m);
         }
-        let f = Rc::new(Fader { node: RefCell::new(node), scale, label: lab, mute, btns, updating: Cell::new(false), busy: Cell::new(0), auto: Cell::new(false), bus: RefCell::new(None), max_db: Cell::new(config::MAX_DB) });
+        let f = Rc::new(Fader { node: RefCell::new(node), scale, label: lab, mute, btns, ov, updating: Cell::new(false), busy: Cell::new(0), auto: Cell::new(false), bus: RefCell::new(None), max_db: Cell::new(config::MAX_DB) });
         // double-click the dB label area resets to 0 dB
         let gest = gtk::GestureClick::new();
         let fw = Rc::downgrade(&f);
@@ -1690,13 +1706,123 @@ impl App {
         // auto-normalize: the IN tap's pre-fader RMS drives the real slider (no extra tap)
         // auto-normalize: one channel per input for the whole session (N only gates `step`), resumed from the saved state
         if !self.norm.borrow().contains_key(&id) {
-            self.norm.borrow_mut().insert(id.clone(), crate::norm::Channel::resume(inp.gain_db, inp.norm_base, inp.norm_out));
+            let mut ch = crate::norm::Channel::resume(inp.gain_db, inp.norm_base, inp.norm_out);
+            if let Some(t) = inp.norm_target {
+                ch.set_target(t);
+            }
+            self.norm.borrow_mut().insert(id.clone(), ch);
             self.norm_store(&id);
         }
+        // #28: with N on the fader cap splits in two on the same track: the left half is the gain (auto
+        // moves it), the right half is the Target, the loudness he wants. Drag the right half to set it.
+        let lo_t = crate::norm::TARGET_MIN_DB;
+        let hi_t = crate::norm::TARGET_MAX_DB;
+        let tgt_val = label("", "small");
+        tgt_val.set_label(&format!("target {:.0}", self.norm.borrow().get(&id).map_or(crate::norm::TARGET_DB, |c| c.out)));
+        fb.insert_child_after(&tgt_val, Some(&fader_rc.label));
+        let cap = gtk::DrawingArea::new();
+        cap.set_can_target(false);
+        fader_rc.ov.add_overlay(&cap);
+        // slider travel on the scale: 40 px cap, centre runs the trough minus the cap length
+        const CAP_H: f64 = 40.0;
+        let geom = |sc: &gtk::Scale| {
+            let r = sc.range_rect();
+            let (x, y, w, h) = (r.x() as f64, r.y() as f64, r.width() as f64, r.height() as f64);
+            (x + w / 2.0, y + CAP_H / 2.0, (h - CAP_H).max(1.0))
+        };
+        {
+            let (sc, w, id2) = (fader_rc.scale.clone(), Rc::downgrade(self), id.clone());
+            cap.set_draw_func(move |_, cr, _, _| {
+                let (cx, top, span) = geom(&sc);
+                let frac = w.upgrade().map_or(0.0, |a| target_frac(a.norm.borrow().get(&id2)));
+                let yc = top + (1.0 - frac) * span;
+                let (x0, w, y0, h) = (cx + 2.0, 12.0, yc - CAP_H / 2.0, CAP_H);
+                let g = gtk::cairo::LinearGradient::new(0.0, y0, 0.0, y0 + h);
+                for (o, c) in [(0.0, 0.29), (0.18, 0.17), (0.30, 0.23), (0.47, 0.16), (0.53, 0.16), (0.70, 0.23), (0.82, 0.17), (1.0, 0.11)] {
+                    g.add_color_stop_rgb(o, c, c, c + 0.02);
+                }
+                cr.rectangle(x0, y0, w, h);
+                let _ = cr.set_source(&g);
+                let _ = cr.fill();
+                // index line in the N colour, so the target half reads apart from the gain half
+                cr.set_source_rgb(0.35, 0.78, 0.98);
+                cr.rectangle(x0, yc - 1.5, w, 3.0);
+                let _ = cr.fill();
+                cr.set_source_rgb(0.0, 0.0, 0.0);
+                cr.set_line_width(1.0);
+                cr.rectangle(x0 + 0.5, y0 + 0.5, w - 1.0, h - 1.0);
+                let _ = cr.stroke();
+            });
+        }
+        // drag on the right half of the track moves the Target; the left half stays the gain fader
+        let set_target = {
+            let (app, id2, val, cap2) = (self.clone(), id.clone(), tgt_val.clone(), cap.clone());
+            Rc::new(move |v: f64| {
+                let v = ((v * 2.0).round() / 2.0).clamp(lo_t, hi_t);
+                cap2.queue_draw();
+                if let Some(c) = app.norm.borrow_mut().get_mut(&id2) {
+                    c.set_target(v);
+                }
+                if let Some(i) = app.cfg.borrow_mut().inputs.iter_mut().find(|i| i.id == id2) {
+                    i.norm_target = Some(v);
+                }
+                app.norm_store(&id2);
+                val.set_label(&format!("target {v:.0}"));
+                app.mark_dirty();
+            })
+        };
+        {
+            let drag = gtk::GestureDrag::new();
+            drag.set_propagation_phase(gtk::PropagationPhase::Capture);
+            let (sc, cap3, st, start_y) = (fader_rc.scale.clone(), cap.clone(), set_target.clone(), Rc::new(Cell::new(0.0)));
+            let pos_db = move |sc: &gtk::Scale, y: f64| {
+                let (_, top, span) = geom(sc);
+                lo_t + (1.0 - ((y - top) / span).clamp(0.0, 1.0)) * (hi_t - lo_t)
+            };
+            {
+                let (sc, cap3, st, sy) = (sc.clone(), cap3.clone(), st.clone(), start_y.clone());
+                drag.connect_drag_begin(move |g, x, y| {
+                    let (cx, _, _) = geom(&sc);
+                    if !cap3.is_visible() || x < cx + 1.0 {
+                        g.set_state(gtk::EventSequenceState::Denied);
+                        return;
+                    }
+                    g.set_state(gtk::EventSequenceState::Claimed);
+                    sy.set(y);
+                    st(pos_db(&sc, y));
+                });
+            }
+            drag.connect_drag_update(move |_, _, dy| {
+                st(pos_db(&sc, start_y.get() + dy));
+            });
+            fader_rc.ov.add_controller(drag);
+        }
+        let on0 = inp.normalize;
+        cap.set_visible(on0);
+        tgt_val.set_visible(on0);
+        if on0 {
+            fader_rc.scale.add_css_class("split");
+        }
+        let tgt_col = (cap.clone(), tgt_val.clone(), fader_rc.scale.clone());
         if let Some(pre) = self.levels.borrow().get(&format!("pre:{id}")).cloned() {
-            let (w, id2, fw) = (Rc::downgrade(self), id.clone(), Rc::downgrade(&fader_rc));
+            let (w, id2, fw, nw, cw) = (Rc::downgrade(self), id.clone(), Rc::downgrade(&fader_rc), tgt_val.downgrade(), cap.downgrade());
             self.console_ticks.borrow_mut().push(Box::new(move |dt| {
                 let (Some(app), Some(f)) = (w.upgrade(), fw.upgrade()) else { return };
+                if let Some(n) = nw.upgrade() {
+                    if n.is_mapped() {
+                        let t = app.norm.borrow().get(&id2).filter(|_| app.cfg.borrow().inputs.iter().any(|i| i.id == id2 && i.normalize)).map(|c| match c.loud_db() {
+                            Some(l) => format!("target {:.0} · now {l:.0}", c.out),
+                            None => format!("target {:.0}", c.out),
+                        }).unwrap_or_default();
+                        if n.label() != t {
+                            n.set_label(&t);
+                            // the cap draws the channel's target, which a remote Target may have just moved
+                            if let Some(c) = cw.upgrade() {
+                                c.queue_draw();
+                            }
+                        }
+                    }
+                }
                 let on = app.mixer.locals().norm && app.cfg.borrow().inputs.iter().any(|i| i.id == id2 && i.normalize);
                 let (g, anchored) = match app.norm.borrow_mut().get_mut(&id2) {
                     Some(c) if on => {
@@ -1841,9 +1967,16 @@ impl App {
             n_btn.set_tooltip_text(Some("Auto-normalize: moves this slider to keep the channel at an even loudness (saved)"));
             n_btn.set_active(inp.normalize);
             {
-                let (app, id2) = (self.clone(), id.clone());
+                let (app, id2, tc) = (self.clone(), id.clone(), tgt_col.clone());
                 n_btn.connect_toggled(move |b| {
                     let on = b.is_active();
+                    tc.0.set_visible(on);
+                    tc.1.set_visible(on);
+                    if on {
+                        tc.2.add_css_class("split");
+                    } else {
+                        tc.2.remove_css_class("split");
+                    }
                     {
                         let mut c = app.cfg.borrow_mut();
                         if let Some(i) = c.inputs.iter_mut().find(|i| i.id == id2) {
@@ -2170,6 +2303,7 @@ impl App {
                     normalize: false,
                     norm_base: None,
                     norm_out: None,
+                    norm_target: None,
                 });
             }
             entry.set_text("");
@@ -2766,9 +2900,9 @@ pub fn activate_with(app: &adw::Application, mixer: Rc<dyn Mixer>) {
         .build();
     outer.append(&split);
 
-    // RGB spectrum analyser across the bottom, tapping a chosen bus
-    let spec_buses: Vec<(String, String)> = mixer.load_cfg().buses.iter().map(|b| (names::bus(&b.id), b.name.clone())).collect();
-    let spectrum = Spectrum::new(spec_buses.first().map(|b| b.0.as_str()).unwrap_or("bus_a1"));
+    // RGB spectrum analyser across the bottom, tapping a chosen bus; the list follows the config (the tick below, #92)
+    let spec_buses: Rc<RefCell<Vec<(String, String)>>> = Rc::default();
+    let spectrum = Spectrum::new("");
     let spec_box = gtk::Box::new(gtk::Orientation::Vertical, 6);
     spec_box.set_margin_start(12);
     spec_box.set_margin_end(12);
@@ -2778,13 +2912,12 @@ pub fn activate_with(app: &adw::Application, mixer: Rc<dyn Mixer>) {
     sl.set_xalign(0.0);
     sl.set_hexpand(true);
     spec_head.append(&sl);
-    let names_: Vec<&str> = spec_buses.iter().map(|b| b.1.as_str()).collect();
-    let dd = gtk::DropDown::from_strings(&names_);
+    let dd = gtk::DropDown::from_strings(&[]);
     dd.set_tooltip_text(Some("Which output to analyse"));
     {
         let (sp, sb) = (spectrum.clone(), spec_buses.clone());
         dd.connect_selected_notify(move |d| {
-            if let Some(b) = sb.get(d.selected() as usize) {
+            if let Some(b) = sb.borrow().get(d.selected() as usize) {
                 sp.set_target(&b.0);
             }
         });
@@ -3085,7 +3218,7 @@ pub fn activate_with(app: &adw::Application, mixer: Rc<dyn Mixer>) {
         stems_view::step(&st3, &sp3);
         glib::ControlFlow::Continue
     });
-    let (st2, ww) = (st.clone(), win.downgrade());
+    let (st2, ww, sp2) = (st.clone(), win.downgrade(), spectrum.clone());
     let mut save_tick = 0u32;
     glib::timeout_add_local(Duration::from_millis(100), move || {
         if ww.upgrade().is_none() {
@@ -3155,6 +3288,14 @@ pub fn activate_with(app: &adw::Application, mixer: Rc<dyn Mixer>) {
                 st2.content.remove(&w);
             }
             st2.rebuild();
+        }
+        // bound first: the borrows must end before the dropdown is refilled
+        let spec = spec_rows(&st2.cfg.borrow(), &spec_buses.borrow(), &sp2.target());
+        if let Some((rows, k)) = spec {
+            sp2.set_target(rows.get(k as usize).map_or("", |r| r.0.as_str()));
+            *spec_buses.borrow_mut() = rows;
+            dd.set_model(Some(&gtk::StringList::new(&spec_buses.borrow().iter().map(|r| r.1.as_str()).collect::<Vec<_>>())));
+            dd.set_selected(k);
         }
         save_tick += 1;
         stems_view::housekeep(&st2, remute, save_tick % 10 == 0);
@@ -3293,6 +3434,23 @@ mod host_link_tests {
     }
 }
 
+/// #92: the Spectrum dropdown's (bus node, name) rows for `cfg` and the row to select (the bus it shows, else the
+/// first), or None while `shown` is current. A remote window's config (the hub's) arrives after the dropdown is built.
+fn spec_rows(cfg: &Config, shown: &[(String, String)], target: &str) -> Option<(Vec<(String, String)>, u32)> {
+    let rows: Vec<(String, String)> = cfg.buses.iter().map(|b| (names::bus(&b.id), b.name.clone())).collect();
+    if rows == shown {
+        return None;
+    }
+    let k = rows.iter().position(|r| r.0 == target).unwrap_or(0) as u32;
+    Some((rows, k))
+}
+
+/// Where the Target half of the cap sits (0 bottom, 1 top): the channel's own target, so one set elsewhere moves it too.
+fn target_frac(c: Option<&crate::norm::Channel>) -> f64 {
+    let (lo, hi) = (crate::norm::TARGET_MIN_DB, crate::norm::TARGET_MAX_DB);
+    ((c.map_or(crate::norm::TARGET_DB, |c| c.out) - lo) / (hi - lo)).clamp(0.0, 1.0)
+}
+
 /// `wavelink-mixer remote <addr>` (#44): the same mixer window, driven by the hub over the wire.
 pub fn run_remote(opts: crate::console::Opts) -> i32 {
     let app = adw::Application::builder().application_id("local.wavelink.Mixer").build();
@@ -3345,5 +3503,29 @@ mod tests {
         // exhaustive destructuring: adding a Locals field without a gate decision fails to compile here
         let Locals { taps, sysmon, midi, norm, leak } = Locals::for_mixer(false);
         assert!(!(taps || sysmon || midi || norm || leak));
+    }
+
+    #[test]
+    fn spectrum_dropdown_follows_the_hub_config() {
+        // the window starts on the default buses; the hub's config (a renamed bus) arrives later (#92)
+        let d = Config::default_config();
+        let (rows, k) = spec_rows(&d, &[], "").unwrap();
+        assert_eq!((rows.len(), k), (d.buses.len(), 0));
+        let mut hub = d.clone();
+        hub.buses[1].name = "Stream Mix".into();
+        let (rows2, k2) = spec_rows(&hub, &rows, &rows[1].0).unwrap();
+        assert_eq!(rows2[1].1, "Stream Mix");
+        assert_eq!(k2, 1, "the bus it was showing stays selected");
+        assert!(spec_rows(&hub, &rows2, &rows2[1].0).is_none(), "an unchanged bus list leaves the dropdown alone");
+    }
+
+    #[test]
+    fn target_cap_sits_at_the_channel_target() {
+        // a Target set elsewhere (apply_external -> set_target) must move the drawn cap too (#92 review)
+        let mut c = crate::norm::Channel::untouched(0.0);
+        c.set_target(crate::norm::TARGET_MAX_DB);
+        assert_eq!(target_frac(Some(&c)), 1.0);
+        c.set_target(crate::norm::TARGET_MIN_DB);
+        assert_eq!(target_frac(Some(&c)), 0.0);
     }
 }
