@@ -4,7 +4,7 @@ use std::process::{Command, Stdio};
 use std::sync::mpsc::Sender;
 use std::time::{Duration, Instant};
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
 pub struct Stats {
     pub cpu: f64,          // % of one core: pipewire + pipewire-pulse + wireplumber + mixer engine
     pub gui_cpu: f64,      // % of one core: this mixer window itself
@@ -17,7 +17,7 @@ pub struct Stats {
     pub rate: u64,
     pub quantum: u64,
     pub warnings: u64,     // xrun/underrun/resync warnings since PipeWire started
-    pub services: Vec<(&'static str, bool)>,
+    pub services: Vec<(String, bool)>,
 }
 
 /// Stats line under the clock: the quantum is one cycle of the graph, not a latency figure.
@@ -159,12 +159,12 @@ pub fn spawn(tx: Sender<Stats>) {
             let states: Vec<bool> = act.lines().map(|l| l.trim() == "active").collect();
             let labels = ["PIPEWIRE", "WIREPLUMBER", "ENGINE", "EASYEFFECTS", "SPOTIFY"];
             for (k, _) in units.iter().enumerate() {
-                st.services.push((labels[k], states.get(k).copied().unwrap_or(false)));
+                st.services.push((labels[k].into(), states.get(k).copied().unwrap_or(false)));
             }
             let discord = Command::new("pgrep").args(["-f", "/app/discord/Discord|DiscordCanary"]).stdout(Stdio::null()).status().map(|s| s.success()).unwrap_or(false);
-            st.services.push(("DISCORD", discord));
+            st.services.push(("DISCORD".into(), discord));
             let portal = std::fs::read_to_string("/proc/self/mountinfo").map(|m| m.contains("/doc ") && m.contains("portal")).unwrap_or(false);
-            st.services.push(("PORTAL", portal));
+            st.services.push(("PORTAL".into(), portal));
             if tx.send(st).is_err() {
                 return;
             }

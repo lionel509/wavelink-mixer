@@ -683,7 +683,7 @@ mod tests {
         assert_eq!(r.state.as_ref().unwrap().rev, 2);
         r.on_msg(ServerMsg::Ack { id: 1, ok: true, error: None, note: Some("capped".into()) });
         assert_eq!(r.note.as_ref().unwrap().0, "capped");
-        r.on_msg(ServerMsg::Meters { meters: p::Meters { inputs: vec![], buses: vec![p::Level { id: "a1".into(), peak_db: -3.0, rms_db: -12.0 }] } });
+        r.on_msg(ServerMsg::Meters { meters: p::Meters { inputs: vec![], buses: vec![p::Level { id: "a1".into(), peak_db: -3.0, rms_db: -12.0, ..Default::default() }], ..Default::default() } });
         r.step_meters(0.016);
         assert_eq!(r.meters["bus:a1"].peak, -3.0);
         // unlock state comes from the server, and it can take it back

@@ -1032,3 +1032,37 @@ fn safety_raise() -> f64 {
 mod breaker_r5;
 #[path = "breaker_r6.rs"]
 mod breaker_r6;
+
+// ---- #91: hub stats for the SYSTEM panel, Restart from a remote window
+
+#[test]
+fn full_window_gets_hub_stats_and_a_plain_client_does_not() {
+    let r = rig("stats");
+    *r.fake.stats.lock().unwrap() = Some(serde_json::json!({"cpu": 4.0, "rate": 48000}));
+    let mut f = connect(&r);
+    hello_full(&mut f);
+    let (mut p, _) = join(&r);
+    let t0 = Instant::now();
+    let got = loop {
+        match recv(&mut f) {
+            Some(ServerMsg::Stats { stats }) => break Some(stats),
+            Some(_) if t0.elapsed() < Duration::from_secs(3) => continue,
+            _ => break None,
+        }
+    };
+    assert_eq!(got.map(|s| s["cpu"].clone()), Some(serde_json::json!(4.0)));
+    let plain = collect(&mut p, Duration::from_millis(200));
+    assert!(!plain.iter().any(|m| matches!(m, ServerMsg::Stats { .. })), "{plain:?}");
+}
+
+#[test]
+fn restart_message_reaches_the_backend() {
+    let r = rig("restart");
+    let (mut ws, _) = join(&r);
+    send(&mut ws, &ClientMsg::Restart { full: true });
+    let t0 = Instant::now();
+    while r.fake.restarts.lock().unwrap().is_empty() && t0.elapsed() < Duration::from_secs(3) {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(*r.fake.restarts.lock().unwrap(), [true]);
+}

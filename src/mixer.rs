@@ -15,6 +15,8 @@ pub enum Event {
     Graph(Graph),
     Config,
     Meters(Meters),
+    /// The hub's sysmon stats for the SYSTEM panel (#91).
+    Stats(crate::sysmon::Stats),
     Link(link::Event),
 }
 
@@ -26,12 +28,11 @@ pub struct Locals {
     pub midi: bool,
     pub norm: bool,
     pub leak: bool,
-    pub restart: bool,
 }
 
 impl Locals {
     pub fn for_mixer(local: bool) -> Locals {
-        Locals { taps: local, sysmon: local, midi: local, norm: local, leak: local, restart: local }
+        Locals { taps: local, sysmon: local, midi: local, norm: local, leak: local }
     }
 }
 
@@ -290,6 +291,10 @@ impl Mixer for RemoteMixer {
                     Err(e) => eprintln!("wavelink: hub graph did not parse: {e}"),
                 },
                 link::Event::Msg(ServerMsg::Meters { meters: m }) => out.push(Event::Meters(m)),
+                link::Event::Msg(ServerMsg::Stats { stats }) => match serde_json::from_value(stats) {
+                    Ok(s) => out.push(Event::Stats(s)),
+                    Err(e) => eprintln!("wavelink: hub stats did not parse: {e}"),
+                },
                 link::Event::Msg(ServerMsg::Delta { rev, changes }) => {
                     if let Some(mac) = &self.mac {
                         changes.iter().for_each(|d| mac.on_delta(d));
@@ -365,12 +370,22 @@ mod tests {
         // I3: a remote window starts no window-local engine
         assert_eq!(
             Locals::for_mixer(false),
-            Locals { taps: false, sysmon: false, midi: false, norm: false, leak: false, restart: false }
+            Locals { taps: false, sysmon: false, midi: false, norm: false, leak: false }
         );
         assert_eq!(
             Locals::for_mixer(true),
-            Locals { taps: true, sysmon: true, midi: true, norm: true, leak: true, restart: true }
+            Locals { taps: true, sysmon: true, midi: true, norm: true, leak: true }
         );
+    }
+
+    #[test]
+    fn remote_turns_hub_stats_into_a_stats_event() {
+        let (m, feed, _out) = RemoteMixer::for_test();
+        let st = crate::sysmon::Stats { cpu: 12.0, rate: 48000, quantum: 256, warnings: 2, services: vec![("PIPEWIRE".into(), true)], ..Default::default() };
+        feed.send(ServerMsg::Stats { stats: serde_json::to_value(&st).unwrap() }).unwrap();
+        let got: Vec<crate::sysmon::Stats> = m.events().into_iter().filter_map(|e| if let Event::Stats(s) = e { Some(s) } else { None }).collect();
+        assert_eq!(got.len(), 1);
+        assert_eq!((got[0].cpu, got[0].quantum, got[0].warnings, &got[0].services), (12.0, 256, 2, &st.services));
     }
 
     #[test]

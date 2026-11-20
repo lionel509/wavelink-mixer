@@ -252,10 +252,6 @@ impl Meter {
             db[c] = if raw.is_nan() { self.last[c].get() } else { raw };
             self.last[c].set(db[c]);
         }
-        if self.child.is_none() {
-            // a silent tap (remote window, #44): apply_meters keeps `out` current from the hub
-            db = [self.out.get().0; 2];
-        }
         // L/R solo: both ears get the one side (the monitor shows what is heard)
         match self.side.get() {
             Side::Left => db[1] = db[0],
@@ -267,28 +263,34 @@ impl Meter {
         }
         let raw = f64::from_bits(self.rms.swap(f64::NAN.to_bits(), std::sync::atomic::Ordering::Relaxed));
         let r = if raw.is_nan() { self.last_rms.get() } else { raw };
-        let r = if self.child.is_none() { self.out.get().1 } else { r };
         self.last_rms.set(r);
         if let Some(vu) = &self.vu {
             vu.step(r, dt);
         }
         self.out.set((db[0].max(db[1]), r));
     }
+
+    /// A hub level into a remote window's silent tap (#44, #91): the same cells a local pw-record reader fills.
+    fn feed(&self, l: &wavelink_proto::Level) {
+        use std::sync::atomic::Ordering::Relaxed;
+        let [a, b] = l.lr.unwrap_or([l.peak_db; 2]);
+        self.level[0].store((a as f64).to_bits(), Relaxed);
+        self.level[1].store((b as f64).to_bits(), Relaxed);
+        self.rms.store((l.rms_db as f64).to_bits(), Relaxed);
+        // none = silence, or an older hub: flat bars
+        *self.bands.lock().unwrap() = (0..crate::dash::BANDS).map(|k| l.bands.get(k).map_or(0.0, |&x| x as f32 / 255.0)).collect();
+    }
 }
 
-/// Hub meter levels as the window's cell keys (#44): an input feeds `pre:`, `post:` and `in:`, a bus `bus:`.
-fn meters_to_levels(m: &wavelink_proto::Meters) -> Vec<(String, (f32, f32))> {
-    let mut out = Vec::new();
-    for l in &m.inputs {
-        let v = (l.peak_db as f32, l.rms_db as f32);
-        for p in ["pre", "post", "in"] {
-            out.push((format!("{p}:{}", l.id), v));
-        }
-    }
-    for l in &m.buses {
-        out.push((format!("bus:{}", l.id), (l.peak_db as f32, l.rms_db as f32)));
-    }
-    out
+/// Hub levels keyed by the silent tap each feeds (`Meter::node`): an input's IN tap gets the pre-fader level
+/// (the post-fader one from an older hub, which sends none), its strip meter the post-fader one, a bus its meter.
+fn hub_taps(m: &wavelink_proto::Meters) -> Vec<(String, &wavelink_proto::Level)> {
+    let pid = std::process::id();
+    let pre = if m.pre.is_empty() { &m.inputs } else { &m.pre };
+    [("pre_", pre), ("", &m.inputs), ("bus_", &m.buses)]
+        .into_iter()
+        .flat_map(|(kind, ls)| ls.iter().map(move |l| (format!("meter_{kind}{}.{pid}", l.id), l)))
+        .collect()
 }
 
 /// Meter on a sink monitor / source (`target`), or unconnected (`None`, linked manually as `name`).
@@ -415,6 +417,8 @@ pub struct App {
     rack_page: gtk::Box,
     /// system gauges, shown under the output strips
     sys_panel: gtk::Box,
+    /// into the SYSTEM panel: the hub's stats for a remote window (#91)
+    stats_tx: std::sync::mpsc::Sender<crate::sysmon::Stats>,
     /// the engine this window reads and writes (#44): the local PipeWire engine, or the hub over the wire
     mixer: Rc<dyn Mixer>,
     /// the MacBook-style host strips (#37)
@@ -2228,11 +2232,12 @@ impl App {
         pop
     }
 
-    /// Hub levels for a remote window (#44): fill the strips' pre/post/bus meter cells.
+    /// Hub levels for a remote window (#44): into the IN, strip and bus meters' taps.
     fn apply_meters(&self, m: &wavelink_proto::Meters) {
-        for (k, (peak, rms)) in meters_to_levels(m) {
-            if let Some(c) = self.levels.borrow().get(&k) {
-                c.set((peak as f64, rms as f64));
+        let hub: HashMap<String, &wavelink_proto::Level> = hub_taps(m).into_iter().collect();
+        for t in self.meters.borrow().iter() {
+            if let Some(l) = hub.get(&t.node) {
+                t.feed(l);
             }
         }
     }
@@ -2632,27 +2637,21 @@ fn restart_audio(st: &Rc<App>, btn: &adw::SplitButton, full: bool) {
         st.save_cfg();
         st.dirty.set(false);
     }
-    // Engine restart; if PipeWire itself is unresponsive, escalate to a full restart.
-    let full_cmd = "systemctl --user restart pipewire.service pipewire-pulse.service wireplumber.service; \
-                    systemctl --user restart wavelink-engine.service wavelink-personal.service";
-    let script = if full {
-        full_cmd.to_string()
+    // a remote window asks the hub, which runs the same restart and drops the connection (the link reconnects)
+    let mut child = if st.mixer.is_local() {
+        let Ok(c) = crate::engine::restart_cmd(full, false).spawn() else { return };
+        Some(c)
     } else {
-        format!("if timeout 3 pw-cli info 0 >/dev/null 2>&1; then systemctl --user restart wavelink-engine.service; else {full_cmd}; fi")
+        st.mixer.send(wavelink_proto::ClientMsg::Restart { full });
+        None
     };
-    let child = std::process::Command::new("timeout")
-        .args(["60", "sh", "-c", &script])
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .spawn();
-    let Ok(mut child) = child else { return };
     btn.set_sensitive(false);
     btn.set_label("Restarting…");
     let (st, btn) = (st.clone(), btn.clone());
     let mut settle = 0u32;
     glib::timeout_add_local(Duration::from_millis(250), move || {
         if settle == 0 {
-            if matches!(child.try_wait(), Ok(None)) {
+            if child.as_mut().is_some_and(|c| matches!(c.try_wait(), Ok(None))) {
                 return glib::ControlFlow::Continue;
             }
             settle = 1;
@@ -2831,13 +2830,12 @@ pub fn activate_with(app: &adw::Application, mixer: Rc<dyn Mixer>) {
     sys_top.append(&sys_info);
     sys_panel.append(&sys_top);
     sys_panel.append(&lights_row);
+    let (stx, srx) = std::sync::mpsc::channel::<crate::sysmon::Stats>();
     {
-        let (stx, srx) = std::sync::mpsc::channel::<crate::sysmon::Stats>();
         if mixer.locals().sysmon {
-            crate::sysmon::spawn(stx);
+            crate::sysmon::spawn(stx.clone());
         } else {
-            lights_row.set_visible(false);
-            warn_lbl.set_label("hub stats are not sent yet");
+            warn_lbl.set_label("hub stats are not sent yet"); // until the hub's first Stats (#91)
         }
         let (cd, fdd, cl, wl, lr, lk) = (cpu_dial.clone(), fd_dial.clone(), clock_lbl.clone(), warn_lbl.clone(), lights_row.clone(), leak_lbl.clone());
         // needles animate on the frame clock (never starves redraws); data arrives every 2 s
@@ -2857,7 +2855,7 @@ pub fn activate_with(app: &adw::Application, mixer: Rc<dyn Mixer>) {
             });
         }
         // the services row is rebuilt only when a service changes state (it was rebuilt every tick)
-        let last_svc: RefCell<Vec<(&'static str, bool)>> = RefCell::new(vec![]);
+        let last_svc: RefCell<Vec<(String, bool)>> = RefCell::new(vec![]);
         glib::timeout_add_local(Duration::from_millis(250), move || {
             while let Ok(st) = srx.try_recv() {
                 cd.set(st.cpu, &format!("{:.0}% of 1 core", st.cpu));
@@ -2926,6 +2924,7 @@ pub fn activate_with(app: &adw::Application, mixer: Rc<dyn Mixer>) {
         _player: player.clone(),
         rack_page: rack_page.clone(),
         sys_panel: sys_panel.clone(),
+        stats_tx: stx,
         mixer: mixer.clone(),
         hosts_box: hosts_box.clone(),
         last_hosts: RefCell::new(vec![]),
@@ -2979,7 +2978,6 @@ pub fn activate_with(app: &adw::Application, mixer: Rc<dyn Mixer>) {
         .label("Restart audio")
         .tooltip_text("Restart the mixer engine (rebuilds strips, routes and outputs)")
         .build();
-restart.set_visible(mixer.locals().restart);
     let full = gtk::Button::with_label("Full restart (PipeWire + engine)");
     full.add_css_class("flat");
     let pop = gtk::Popover::new();
@@ -3140,6 +3138,9 @@ restart.set_visible(mixer.locals().restart);
                 Event::Graph(g) => graph = Some(g),
                 Event::Config => st2.pull_cfg(),
                 Event::Meters(m) => st2.apply_meters(&m),
+                Event::Stats(s) => {
+                    let _ = st2.stats_tx.send(s);
+                }
             }
         }
         if let Some(g) = graph {
@@ -3308,23 +3309,41 @@ mod tests {
     use wavelink_proto::{Level, Meters};
 
     #[test]
-    fn meters_to_levels_writes_pre_post_in_and_bus_keys() {
-        let m = Meters {
-            inputs: vec![Level { id: "spotify".into(), peak_db: -6.0, rms_db: -12.0 }],
-            buses: vec![Level { id: "b2".into(), peak_db: -3.0, rms_db: -9.0 }],
-        };
-        let got = meters_to_levels(&m);
-        assert!(got.contains(&("pre:spotify".to_string(), (-6.0f32, -12.0f32))));
-        assert!(got.contains(&("post:spotify".to_string(), (-6.0f32, -12.0f32))));
-        assert!(got.contains(&("in:spotify".to_string(), (-6.0f32, -12.0f32))));
-        assert!(got.contains(&("bus:b2".to_string(), (-3.0f32, -9.0f32))));
-        assert_eq!(got.len(), 4, "{got:?}");
+    fn hub_levels_feed_the_pre_post_and_bus_taps() {
+        let lv = |id: &str, pk: f32| Level { id: id.into(), peak_db: pk, rms_db: pk - 6.0, ..Default::default() };
+        let pid = std::process::id();
+        let m = Meters { inputs: vec![lv("spotify", -18.0)], buses: vec![lv("b2", -3.0)], pre: vec![lv("spotify", -6.0)] };
+        let got: Vec<(String, f32)> = hub_taps(&m).into_iter().map(|(k, l)| (k, l.peak_db)).collect();
+        assert!(got.contains(&(format!("meter_pre_spotify.{pid}"), -6.0)), "{got:?}");
+        assert!(got.contains(&(format!("meter_spotify.{pid}"), -18.0)), "{got:?}");
+        assert!(got.contains(&(format!("meter_bus_b2.{pid}"), -3.0)), "{got:?}");
+        assert_eq!(got.len(), 3, "{got:?}");
+        // an older hub sends no pre list: the IN tap shows the post-fader level, as before #91
+        let old = Meters { pre: vec![], ..m };
+        assert!(hub_taps(&old).iter().any(|(k, l)| *k == format!("meter_pre_spotify.{pid}") && l.peak_db == -18.0));
+    }
+
+    #[test]
+    fn remote_meter_shows_the_hubs_left_right_peaks_and_bands() {
+        let m = meter("meter_x", None, None, None, Rc::new(Cell::new(Side::Stereo)), false).unwrap();
+        let mut bands = vec![0u8; crate::dash::BANDS];
+        bands[100] = 255;
+        m.feed(&Level { id: "x".into(), peak_db: -6.0, rms_db: -12.0, lr: Some([-6.0, -20.0]), bands });
+        m.tick(0.03);
+        assert_eq!((m.last[0].get(), m.last[1].get()), (-6.0, -20.0));
+        assert_eq!(m.out.get(), (-6.0, -12.0));
+        assert_eq!(m.bands.lock().unwrap()[100], 1.0);
+        // an older hub: one peak for both sides, no bands (flat bars, as before #91)
+        m.feed(&Level { id: "x".into(), peak_db: -9.0, rms_db: -15.0, ..Default::default() });
+        m.tick(0.03);
+        assert_eq!((m.last[0].get(), m.last[1].get()), (-9.0, -9.0));
+        assert_eq!(m.bands.lock().unwrap()[100], 0.0);
     }
 
     #[test]
     fn locals_gate_list_matches_the_trait() {
         // exhaustive destructuring: adding a Locals field without a gate decision fails to compile here
-        let Locals { taps, sysmon, midi, norm, leak, restart } = Locals::for_mixer(false);
-        assert!(!(taps || sysmon || midi || norm || leak || restart));
+        let Locals { taps, sysmon, midi, norm, leak } = Locals::for_mixer(false);
+        assert!(!(taps || sysmon || midi || norm || leak));
     }
 }

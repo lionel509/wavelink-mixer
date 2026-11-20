@@ -371,6 +371,12 @@ pub fn serve(opts: Opts, backend: Arc<dyn Backend>) -> std::io::Result<Running> 
         std::thread::Builder::new().name("remote-graph".into()).spawn(move || {
             while !inner.stop.load(Ordering::SeqCst) {
                 let any_full = inner.lock().clients.iter().any(|c| c.full);
+                if let Some(stats) = inner.backend.stats(any_full) {
+                    let json: Arc<str> = ServerMsg::Stats { stats }.to_json().into();
+                    for c in inner.lock().clients.iter().filter(|c| c.full) {
+                        let _ = c.tx.try_send(json.clone());
+                    }
+                }
                 if any_full {
                     if let Some(g) = inner.backend.graph_wire() {
                         if let Ok(v) = serde_json::to_value(&g) {
@@ -965,7 +971,7 @@ impl Inner {
                             let live = |b: &str| unlocks.get(b).is_some_and(|t| *t > Instant::now());
                             Some(self.command(id, &cmd, &live))
                         }
-                        Ok(ClientMsg::SaveConfig { .. } | ClientMsg::Pw { .. }) if self.token_gen.load(Ordering::SeqCst) != token_gen => {
+                        Ok(ClientMsg::SaveConfig { .. } | ClientMsg::Pw { .. } | ClientMsg::Restart { .. }) if self.token_gen.load(Ordering::SeqCst) != token_gen => {
                             break Err("token rotated".into());
                         }
                         Ok(ClientMsg::SaveConfig { id, base, mine }) => {
@@ -975,6 +981,11 @@ impl Inner {
                         Ok(ClientMsg::Pw { id, cmd }) => {
                             let live = |b: &str| unlocks.get(b).is_some_and(|t| *t > Instant::now());
                             Some(self.pw(id, cmd, &live))
+                        }
+                        Ok(ClientMsg::Restart { full }) => {
+                            eprintln!("wavelink remote: {who} restarts the {}", if full { "audio system" } else { "engine" });
+                            self.backend.restart(full);
+                            None
                         }
                         Ok(ClientMsg::Subscribe { meters: on }) => {
                             meters.store(on, Ordering::Relaxed);
