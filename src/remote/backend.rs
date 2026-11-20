@@ -295,7 +295,7 @@ impl Cells {
             carry.extend_from_slice(&buf[..n]);
             let frames = carry.len() / 8;
             let (mut mx, mut sq) = ([0.0f64; 2], 0.0f64);
-            for f in carry[..frames * 8].chunks_exact(8) {
+            for f in carry.as_chunks::<8>().0 {
                 let x = [0, 4].map(|o| f32::from_le_bytes([f[o], f[o + 1], f[o + 2], f[o + 3]]));
                 fft.push(x[0], x[1]);
                 for c in 0..2 {
@@ -304,10 +304,8 @@ impl Cells {
                 }
             }
             carry.drain(..frames * 8);
-            for c in 0..2 {
-                if mx[c] > f64::from_bits(self.peak[c].load(Ordering::Relaxed)) {
-                    self.peak[c].store(mx[c].to_bits(), Ordering::Relaxed);
-                }
+            for (pk, m) in self.peak.iter().zip(mx) {
+                pk.fetch_max(m.to_bits(), Ordering::Relaxed); // non-negative f64 bits sort like the values
             }
             if let Some(b) = fft.take() {
                 *self.bands.lock().unwrap_or_else(|e| e.into_inner()) = b;
