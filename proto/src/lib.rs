@@ -356,7 +356,7 @@ pub struct Level {
     /// Peaks of the left and right channel. None from older hubs (both sides show `peak_db`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lr: Option<[f32; 2]>,
-    /// Spectrum: the window's analyser bands (0..1) as 0..=255. Empty from older hubs (flat bars).
+    /// Spectrum: the window's analyser bands (0..1) as 0..=255. Empty when all zero, and from older hubs (flat bars).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub bands: Vec<u8>,
 }

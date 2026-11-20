@@ -284,6 +284,8 @@ struct Cells {
 
 impl Cells {
     /// Raw f32 stereo until EOF.
+    // ponytail: every tap runs its own FFT (16 taps ~27% of a core on the Docker rig, like the local window's);
+    // compute only when a frame goes out if the hub's CPU matters
     fn read(&self, mut out: impl Read) {
         let (mut buf, mut carry, mut fft) = (vec![0u8; 8 * 1920], Vec::<u8>::new(), crate::dash::Fft::new());
         while let Ok(n) = out.read(&mut buf) {
@@ -316,14 +318,15 @@ impl Cells {
         }
     }
 
-    /// The level since the last call (-90 dBFS for silence), bands as 0..=255.
+    /// The level since the last call (-90 dBFS for silence), bands as 0..=255 (none for an all-zero spectrum).
     fn take(&self, id: &str) -> p::Level {
         let db = |x: f64| if x > 0.0 { (20.0 * x.log10()).max(-90.0) } else { -90.0 };
         let lr = self.peak.each_ref().map(|pk| db(f64::from_bits(pk.swap(0f64.to_bits(), Ordering::Relaxed))) as f32);
         let mut a = self.acc.lock().unwrap_or_else(|e| e.into_inner());
         let rms = if a.1 > 0 { (a.0 / a.1 as f64).sqrt() } else { 0.0 };
         *a = (0.0, 0);
-        let bands = self.bands.lock().unwrap_or_else(|e| e.into_inner()).iter().map(|b| (b * 255.0).round() as u8).collect();
+        let bands: Vec<u8> = self.bands.lock().unwrap_or_else(|e| e.into_inner()).iter().map(|b| (b * 255.0).round() as u8).collect();
+        let bands = if bands.iter().all(|&b| b == 0) { vec![] } else { bands };
         p::Level { id: id.into(), peak_db: lr[0].max(lr[1]), rms_db: db(rms) as f32, lr: Some(lr), bands }
     }
 }
@@ -444,6 +447,9 @@ mod tests {
         assert!((a + 6.0).abs() < 0.1 && (b + 26.0).abs() < 0.1, "{a} {b}");
         assert_eq!(l.peak_db, a);
         assert_eq!(c.take("spotify").lr, Some([-90.0, -90.0]), "a take resets the peaks");
+        let quiet = Cells::default();
+        quiet.read(&tone(0.0, 0.0)[..]);
+        assert!(quiet.take("spotify").bands.is_empty(), "silence sends no bands");
     }
 
     #[test]

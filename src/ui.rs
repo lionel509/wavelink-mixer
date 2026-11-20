@@ -277,9 +277,8 @@ impl Meter {
         self.level[0].store((a as f64).to_bits(), Relaxed);
         self.level[1].store((b as f64).to_bits(), Relaxed);
         self.rms.store((l.rms_db as f64).to_bits(), Relaxed);
-        if l.bands.len() == crate::dash::BANDS {
-            *self.bands.lock().unwrap() = l.bands.iter().map(|&x| x as f32 / 255.0).collect();
-        }
+        // none = silence, or an older hub: flat bars
+        *self.bands.lock().unwrap() = (0..crate::dash::BANDS).map(|k| l.bands.get(k).map_or(0.0, |&x| x as f32 / 255.0)).collect();
     }
 }
 
@@ -3334,11 +3333,11 @@ mod tests {
         assert_eq!((m.last[0].get(), m.last[1].get()), (-6.0, -20.0));
         assert_eq!(m.out.get(), (-6.0, -12.0));
         assert_eq!(m.bands.lock().unwrap()[100], 1.0);
-        // an older hub: one peak for both sides, no bands (the bars stay as they were)
+        // an older hub: one peak for both sides, no bands (flat bars, as before #91)
         m.feed(&Level { id: "x".into(), peak_db: -9.0, rms_db: -15.0, ..Default::default() });
         m.tick(0.03);
         assert_eq!((m.last[0].get(), m.last[1].get()), (-9.0, -9.0));
-        assert_eq!(m.bands.lock().unwrap()[100], 1.0);
+        assert_eq!(m.bands.lock().unwrap()[100], 0.0);
     }
 
     #[test]
