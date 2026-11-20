@@ -1,6 +1,8 @@
 //! The "apply to the live graph" layer behind a trait, so the server runs in tests without PipeWire.
 use crate::config::{db_to_vol, names, Config, InputKind};
 use crate::pw::{self, Graph};
+use crate::stemcfg::StemsCfg;
+use crate::stems::{Session, Shared};
 use std::collections::HashMap;
 use std::io::Read;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -37,6 +39,12 @@ pub trait Backend: Send + Sync + 'static {
     }
     /// Restart the engine (`full`: PipeWire too) for a remote window's Restart audio button.
     fn restart(&self, _full: bool) {}
+    /// Start (`set`: a remote window's stems settings) or stop (None) the hub's stems session (#94).
+    fn stems(&self, _cfg: &Config, _set: Option<StemsCfg>) {}
+    /// The hub's stems notes, clock and status, and whether a session runs. None = no stems here.
+    fn stems_shared(&self) -> Option<(Shared, bool)> {
+        None
+    }
 }
 
 /// The real thing: wpctl/pw-cli on the same nodes the GUI drives, meters from pw-record taps.
@@ -44,11 +52,13 @@ pub struct PwBackend {
     graph: Mutex<(Instant, Option<Graph>)>,
     taps: Mutex<Taps>,
     stats: Mutex<Option<std::sync::mpsc::Receiver<crate::sysmon::Stats>>>,
+    /// The stems session a remote window runs here (#94), and the notes it shares.
+    stems: Mutex<(Shared, Option<Session>)>,
 }
 
 impl Default for PwBackend {
     fn default() -> Self {
-        PwBackend { graph: Mutex::new((Instant::now() - Duration::from_secs(60), None)), taps: Mutex::new(Taps::default()), stats: Mutex::new(None) }
+        PwBackend { graph: Mutex::new((Instant::now() - Duration::from_secs(60), None)), taps: Mutex::new(Taps::default()), stats: Mutex::new(None), stems: Mutex::new((Shared::new(), None)) }
     }
 }
 
@@ -143,6 +153,21 @@ impl Backend for PwBackend {
         if let Ok(mut c) = crate::engine::restart_cmd(full, true).spawn() {
             std::thread::spawn(move || c.wait());
         }
+    }
+
+    fn stems(&self, cfg: &Config, set: Option<StemsCfg>) {
+        let mut s = self.stems.lock().unwrap_or_else(|e| e.into_inner());
+        s.1 = None; // dropping the old session stops it
+        let Some(want) = set else { return };
+        let src = crate::stemcfg::resolve(cfg, &want.source);
+        if let Some(inp) = cfg.inputs.iter().find(|i| Some(&i.id) == src.as_ref()) {
+            s.1 = Some(Session::start(crate::stemcfg::opts(inp, &want), s.0.clone(), None));
+        }
+    }
+
+    fn stems_shared(&self) -> Option<(Shared, bool)> {
+        let s = self.stems.lock().unwrap_or_else(|e| e.into_inner());
+        Some((s.0.clone(), s.1.is_some()))
     }
 
     fn apply(&self, cfg: &Config, cmd: &p::Command) {
@@ -378,6 +403,9 @@ pub struct FakeBackend {
     pub pw_log: Mutex<Vec<p::PwCmd>>,
     pub stats: Mutex<Option<serde_json::Value>>,
     pub restarts: Mutex<Vec<bool>>,
+    /// every stems start (Some) and stop (None), and the notes tests put in
+    pub stems: Mutex<Vec<Option<StemsCfg>>>,
+    pub stems_shared: Mutex<Option<Shared>>,
 }
 
 impl Backend for FakeBackend {
@@ -395,6 +423,13 @@ impl Backend for FakeBackend {
     }
     fn restart(&self, full: bool) {
         self.restarts.lock().unwrap().push(full);
+    }
+    fn stems(&self, _cfg: &Config, set: Option<StemsCfg>) {
+        self.stems.lock().unwrap().push(set);
+    }
+    fn stems_shared(&self) -> Option<(Shared, bool)> {
+        let on = matches!(self.stems.lock().unwrap().last(), Some(Some(_)));
+        self.stems_shared.lock().unwrap().clone().map(|s| (s, on))
     }
     fn node_is_raop(&self, node: &str) -> bool {
         self.raop_nodes.lock().unwrap().iter().any(|n| n == node)

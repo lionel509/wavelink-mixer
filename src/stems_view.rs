@@ -4,16 +4,18 @@
 use super::App;
 use crate::config::{glib_home, names};
 use crate::dash::{hex_rgb, Spectrum};
-use crate::notes::{save_once, save_status, COLORS, STEMS};
+use crate::notes::{save_once, save_status, Note, Saved, Timeline, COLORS, STEMS};
 use crate::stemcfg::{self, Plays, SepEngine, StemsCfg};
-use crate::stems::{Opts, Session, Shared};
+use crate::stems::{Session, Shared};
 use gtk::prelude::*;
 use gtk::{glib, Orientation};
 use std::cell::{Cell, RefCell};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
+use std::sync::Mutex;
 use std::time::Duration;
+use wavelink_proto::ClientMsg;
 
 const ENGINES: [SepEngine; 2] = [SepEngine::Live, SepEngine::Quality];
 const PLAYS: [Plays; 3] = [Plays::Midi, Plays::Stems, Plays::Nothing];
@@ -24,6 +26,10 @@ pub(super) struct State {
     session: RefCell<Option<Session>>,
     view: RefCell<Option<Rc<View>>>,
     srcs: RefCell<Vec<(String, String)>>,
+    /// A remote window's session runs on the hub (#94).
+    on_hub: Cell<bool>,
+    /// Notes the hub handed to a Save MIDI that failed to write, kept for the next one.
+    pending: Mutex<Timeline>,
 }
 
 impl State {
@@ -34,6 +40,8 @@ impl State {
             session: RefCell::new(None),
             view: RefCell::new(None),
             srcs: RefCell::new(Vec::new()),
+            on_hub: Cell::new(false),
+            pending: Mutex::new(Timeline::new()),
         }
     }
 }
@@ -174,7 +182,7 @@ pub(super) fn wire(app: &Rc<App>, v: Rc<View>) {
     let a = app.clone();
     let vv = v.clone();
     v.replace.connect_toggled(move |cb| {
-        if vv.quiet.get() || a.stems.session.borrow().is_none() {
+        if vv.quiet.get() || !running(&a) {
             return;
         }
         let id = if cb.is_active() { source_for_session(&a, &vv) } else { None };
@@ -248,7 +256,7 @@ pub(super) fn housekeep(app: &Rc<App>, remute: bool, refill: bool) {
             app.graph.borrow().node(&names::strip_in(id)).map(|n| (n.id, n.mute))
         });
         if let Some(id) = stemcfg::remute_target(rep.is_some(), node, None) {
-            crate::pw::set_mute(id, true);
+            app.mixer.set_mute(id, true);
         }
     }
 }
@@ -256,6 +264,55 @@ pub(super) fn housekeep(app: &Rc<App>, remute: bool, refill: bool) {
 /// Stops the session and undoes the live mute. Called on window close.
 pub(super) fn shutdown(app: &App) {
     stop(app);
+}
+
+/// A hub frame (#94) becomes this window's timeline, clock and status, so `step` draws it as it does locally.
+pub(super) fn mirror(sh: &Shared, now: f64, status: String, notes: serde_json::Value) {
+    let tracks: [Vec<Note>; 3] = serde_json::from_value(notes).unwrap_or_default();
+    let mut tl = Timeline::new();
+    for (i, n) in tracks.iter().enumerate() {
+        tl.add(i, n);
+    }
+    *sh.timeline.lock().unwrap() = tl;
+    sh.played.store((now * crate::stems::RATE as f64) as u64, std::sync::atomic::Ordering::Relaxed);
+    *sh.status.lock().unwrap() = status;
+}
+
+/// The hub's answer to Save MIDI: write its notes here, on the window's machine.
+pub(super) fn hub_saved(app: &Rc<App>, notes: serde_json::Value, held: usize) {
+    if let Some(v) = app.stems.view.borrow().clone() {
+        let src = source_id(app, &v).unwrap_or_else(|| "spotify".into());
+        show_saved(&v, save_hub_notes(&app.stems.pending, notes, &glib_home(), &src), held);
+    }
+}
+
+/// Puts the hub's notes into `pending` (kept there when the write fails), then the one Save writer.
+fn save_hub_notes(pending: &Mutex<Timeline>, notes: serde_json::Value, home: &Path, src: &str) -> Result<Saved, String> {
+    let tracks: [Vec<Note>; 3] = serde_json::from_value(notes).map_err(|e| e.to_string())?;
+    pending.lock().map_err(|e| e.to_string())?.put_back(&tracks);
+    save_once(pending, true, || create_midi(home, src, &stamp()))
+}
+
+/// An older hub (#54) refuses the Stems messages with serde's unknown-variant error.
+fn hub_lacks_stems(message: &str) -> bool {
+    message.contains("unknown variant `stems")
+}
+
+/// An error from the hub: if it is an older hub refusing Stems, say so and turn the switch off.
+pub(super) fn hub_error(app: &Rc<App>, message: &str) {
+    let v = app.stems.view.borrow().clone();
+    if let (true, Some(v)) = (hub_lacks_stems(message), v) {
+        say(app, "the hub is too old for Stems: update its engine");
+        v.on.set_active(false);
+    }
+}
+
+/// The link came back: the hub stopped the session with the old connection, so start it again.
+pub(super) fn reconnected(app: &Rc<App>) {
+    let v = app.stems.view.borrow().clone();
+    if let (true, Some(v)) = (app.stems.on_hub.get(), v) {
+        start(app, v.replace.is_active());
+    }
 }
 
 /// home/Music/wavelink/stems-<source>-<stamp>.mid
@@ -374,7 +431,7 @@ fn changed(app: &Rc<App>, v: &Rc<View>, e: Edit) {
     let mut saved = stemcfg::load();
     apply_edit(&mut saved, e);
     saved.save();
-    if app.stems.session.borrow().is_some() {
+    if running(app) {
         stop(app);
         start(app, v.replace.is_active());
     }
@@ -411,29 +468,32 @@ fn start(app: &Rc<App>, replace: bool) {
         v.on.set_active(false);
         return;
     };
-    let (tap, sink) = stemcfg::tap(&input);
     if replace {
         *app.stems.replaced.borrow_mut() = Some(src.clone());
         set_marker(Some(src.clone()));
         app.apply_solo();
     }
-    if !crate::dash::no_audio() {
-        let opts = Opts {
-            tap,
-            tap_sink: sink,
-            engine: want.engine,
-            plays: want.plays,
-            out: "ch_stems".into(),
-            buf_ms: std::env::var("MIXER_STEMS_BUF_MS").ok().and_then(|s| s.parse().ok()).unwrap_or(0),
-            tier: std::env::var("MIXER_STEMS_TIER").ok().and_then(|s| s.parse().ok()),
-        };
-        *app.stems.session.borrow_mut() = Some(Session::start(opts, app.stems.shared.clone(), None));
+    if !app.mixer.is_local() {
+        // a remote window (#94): the hub runs the session on its own capture and sends the notes back
+        app.mixer.send(ClientMsg::Stems { on: true, cfg: serde_json::to_value(&want).unwrap_or_default() });
+        app.stems.on_hub.set(true);
+        say(app, "starting on the hub…");
+    } else if !crate::dash::no_audio() {
+        *app.stems.session.borrow_mut() = Some(Session::start(stemcfg::opts(&input, &want), app.stems.shared.clone(), None));
     }
+}
+
+/// A session runs: in this process, or on the hub for a remote window.
+fn running(app: &App) -> bool {
+    app.stems.session.borrow().is_some() || app.stems.on_hub.get()
 }
 
 /// Drops the session, and if the source was muted live, unmutes it. Touches no widgets.
 fn stop(app: &App) {
     *app.stems.session.borrow_mut() = None;
+    if app.stems.on_hub.replace(false) {
+        app.mixer.send(ClientMsg::Stems { on: false, cfg: serde_json::Value::Null });
+    }
     let was = app.stems.replaced.borrow_mut().take();
     if was.is_some() {
         set_marker(None);
@@ -442,14 +502,23 @@ fn stop(app: &App) {
 }
 
 fn save_midi(app: &Rc<App>, v: &View) {
+    if !app.mixer.is_local() {
+        app.mixer.send(ClientMsg::StemsSave); // the notes are on the hub: `hub_saved` writes them here
+        return;
+    }
     let running = app.stems.session.borrow().is_some();
     let src = source_id(app, v).unwrap_or_else(|| "spotify".into());
     let res = save_once(&app.stems.shared.timeline, running, || {
         create_midi(&glib_home(), &src, &stamp())
     });
+    show_saved(v, res, 0);
+}
+
+/// The status line after a Save; `held` adds the notes still held on the hub.
+fn show_saved(v: &View, res: Result<Saved, String>, held: usize) {
     match res {
-        Ok(s) if s.path.as_os_str().is_empty() => v.status.set_text(&save_status("", 0, s.held)),
-        Ok(s) => v.status.set_text(&save_status(&s.path.display().to_string(), s.per_stem.iter().sum(), s.held)),
+        Ok(s) if s.path.as_os_str().is_empty() => v.status.set_text(&save_status("", 0, s.held + held)),
+        Ok(s) => v.status.set_text(&save_status(&s.path.display().to_string(), s.per_stem.iter().sum(), s.held + held)),
         Err(e) => v.status.set_text(&format!("save failed: {e}")),
     }
 }

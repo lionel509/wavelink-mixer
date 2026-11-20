@@ -102,6 +102,20 @@ pub fn tap(inp: &Input) -> (String, bool) {
     }
 }
 
+/// The session options for reading `inp` with `want`'s engine and plays, in the window and on the hub (#94).
+pub fn opts(inp: &Input, want: &StemsCfg) -> crate::stems::Opts {
+    let (tap, tap_sink) = tap(inp);
+    crate::stems::Opts {
+        tap,
+        tap_sink,
+        engine: want.engine,
+        plays: want.plays,
+        out: "ch_stems".into(),
+        buf_ms: std::env::var("MIXER_STEMS_BUF_MS").ok().and_then(|s| s.parse().ok()).unwrap_or(0),
+        tier: std::env::var("MIXER_STEMS_TIER").ok().and_then(|s| s.parse().ok()),
+    }
+}
+
 /// If an input with id CHANNEL_ID exists, returns false and leaves cfg alone. Otherwise appends the
 /// "Stems" Virtual input (Hardware buses copied from `source` and Virtual buses off; at least one Hardware
 /// bus on) and returns true. Never edits another input.

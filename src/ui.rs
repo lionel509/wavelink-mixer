@@ -2443,6 +2443,10 @@ impl App {
                     self.apply_host_delta(d);
                 }
             }
+            crate::link::Event::Msg(wavelink_proto::ServerMsg::Stems { now, status, notes }) => stems_view::mirror(&self.stems.shared, now, status, notes),
+            crate::link::Event::Msg(wavelink_proto::ServerMsg::StemsSaved { notes, held }) => stems_view::hub_saved(self, notes, held),
+            crate::link::Event::Msg(wavelink_proto::ServerMsg::Error { message, .. }) => stems_view::hub_error(self, &message),
+            crate::link::Event::Connected { .. } => stems_view::reconnected(self),
             _ => {}
         }
     }
