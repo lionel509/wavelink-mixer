@@ -2639,7 +2639,7 @@ fn restart_audio(st: &Rc<App>, btn: &adw::SplitButton, full: bool) {
     }
     // a remote window asks the hub, which runs the same restart and drops the connection (the link reconnects)
     let mut child = if st.mixer.is_local() {
-        let Ok(c) = crate::engine::restart(full) else { return };
+        let Ok(c) = crate::engine::restart_cmd(full, false).spawn() else { return };
         Some(c)
     } else {
         st.mixer.send(wavelink_proto::ClientMsg::Restart { full });

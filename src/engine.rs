@@ -770,7 +770,8 @@ fn spawn_piano() -> Option<(Child, std::process::ChildStdin)> {
 
 /// Restart the mixer engine (`full`: the whole PipeWire stack and the engine), as the Restart audio button does;
 /// the hub runs it for a remote window (#91). If PipeWire itself is unresponsive, an engine restart escalates to full.
-pub fn restart(full: bool) -> std::io::Result<Child> {
+/// `own_unit`: in a transient systemd unit, so it outlives the caller's (the hub is wavelink-engine.service itself).
+pub fn restart_cmd(full: bool, own_unit: bool) -> Command {
     let full_cmd = "systemctl --user restart pipewire.service pipewire-pulse.service wireplumber.service; \
                     systemctl --user restart wavelink-engine.service wavelink-personal.service";
     let script = if full {
@@ -778,7 +779,12 @@ pub fn restart(full: bool) -> std::io::Result<Child> {
     } else {
         format!("if timeout 3 pw-cli info 0 >/dev/null 2>&1; then systemctl --user restart wavelink-engine.service; else {full_cmd}; fi")
     };
-    Command::new("timeout").args(["60", "sh", "-c", &script]).stdout(Stdio::null()).stderr(Stdio::null()).spawn()
+    let mut cmd = Command::new(if own_unit { "systemd-run" } else { "timeout" });
+    if own_unit {
+        cmd.args(["--user", "--collect", "--quiet", "timeout"]);
+    }
+    cmd.args(["60", "sh", "-c", &script]).stdout(Stdio::null()).stderr(Stdio::null());
+    cmd
 }
 
 pub fn run() {
