@@ -18,7 +18,7 @@ pub fn to_state(cfg: &Config, server: &str, rev: u64, caps: &BTreeMap<String, f6
             gain_db: i.gain_db,
             mute: i.mute,
             normalize: i.normalize,
-            norm_target_db: i.norm_out,
+            norm_target_db: i.norm_target.or(i.norm_out),
             routes: cfg.buses.iter().map(|b| (b.id.clone(), { let r = i.route(&b.id); p::Route { on: r.on, level_db: r.level_db } })).collect(),
         })
         .collect();
@@ -87,10 +87,7 @@ pub fn apply(cfg: &mut Config, cmd: &p::Command) -> bool {
                     i.normalize = *on;
                 }
                 if let Some(t) = target_db {
-                    i.norm_out = Some(*t);
-                    if i.norm_base.is_none() {
-                        i.norm_base = Some(i.gain_db);
-                    }
+                    i.norm_target = Some(*t); // the Target slider's field (#92)
                 }
                 true
             }

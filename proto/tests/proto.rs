@@ -123,7 +123,7 @@ fn server_messages_round_trip() {
     rt_server(ServerMsg::Ack { id: 3, ok: true, error: None, note: Some("capped".into()) });
     rt_server(ServerMsg::Ack { id: 4, ok: false, error: Some("unknown bus 'zz'".into()), note: None });
     rt_server(ServerMsg::Meters {
-        meters: Meters { inputs: vec![Level { id: "spotify".into(), peak_db: -3.5, rms_db: -18.0 }], buses: vec![] },
+        meters: Meters { inputs: vec![Level { id: "spotify".into(), peak_db: -3.5, rms_db: -18.0, ..Default::default() }], buses: vec![], pre: vec![] },
     });
     rt_server(ServerMsg::Pong { t: 5 });
 }
@@ -360,4 +360,27 @@ fn old_hello_json_without_full_parses() {
     // the exact shape console.rs and client/ send today
     let s = r#"{"type":"hello","protocol":1,"token":"0123456789abcdef0123456789abcdef","client":"Wavelink Remote 0.1 (macos)","meters":false}"#;
     assert!(matches!(ClientMsg::from_json(s).unwrap(), ClientMsg::Hello(h) if !h.full));
+}
+
+// ---- #91: what a remote window needs for bazzite's meters, spectrum, SYSTEM panel and Restart
+
+#[test]
+fn level_lr_bands_and_pre_default_for_an_older_hub() {
+    // the exact Meters frame a pre-#91 hub sends: no lr, no bands, no pre list
+    let old = r#"{"type":"meters","meters":{"inputs":[{"id":"spotify","peak_db":-3.5,"rms_db":-18.0}],"buses":[]}}"#;
+    match ServerMsg::from_json(old).unwrap() {
+        ServerMsg::Meters { meters } => {
+            assert!(meters.pre.is_empty());
+            assert_eq!((meters.inputs[0].lr, meters.inputs[0].bands.len()), (None, 0));
+        }
+        m => panic!("{m:?}"),
+    }
+    let l = Level { id: "spotify".into(), peak_db: -6.0, rms_db: -12.0, lr: Some([-6.0, -20.0]), bands: vec![0, 128, 255] };
+    rt_server(ServerMsg::Meters { meters: Meters { inputs: vec![l.clone()], buses: vec![], pre: vec![l] } });
+}
+
+#[test]
+fn restart_and_stats_round_trip() {
+    rt_client(ClientMsg::Restart { full: true });
+    rt_server(ServerMsg::Stats { stats: serde_json::json!({"cpu": 4.0, "rate": 48000}) });
 }

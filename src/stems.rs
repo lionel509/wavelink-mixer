@@ -1,7 +1,6 @@
 //! Stems session: taps a channel, separates it, plays and/or shows the stems, and writes notes to the MIDI channel.
 #![allow(dead_code)]
 use crate::config::Config;
-use crate::dash::{Fft, BANDS};
 use crate::dsp::{envelope, onsets, xcorr_lag, BP_RATE};
 use crate::models::{self, ModelSet, S_FILES, U_FILES};
 use crate::notes::{synth_events, Note, Synth, Timeline, MIDI_LAG, STEMS};
@@ -255,12 +254,11 @@ pub fn chunk_header(id: u64, notes: &[Vec<Note>; 3]) -> ChunkHeader {
     ChunkHeader { op: "chunk", id, t0, rate: RATE as u32, frames: CHUNK, stems: STEMS, notes: map, ext: BTreeMap::new() }
 }
 
-/// Shared with the UI: bands are 3 x BANDS; played is in frames at 44.1 kHz.
+/// Shared with the UI: played is in frames at 44.1 kHz.
 /// `current` counts sessions. `Session::start` gives its handle a new `gen` and bumps `current`; a handle
 /// whose `gen` is no longer current (a stopped or replaced session) cannot write any more.
 #[derive(Clone)]
 pub struct Shared {
-    pub bands: Vec<Arc<Mutex<Vec<f32>>>>,
     pub timeline: Arc<Mutex<Timeline>>,
     pub played: Arc<AtomicU64>,
     pub status: Arc<Mutex<String>>,
@@ -271,7 +269,6 @@ pub struct Shared {
 impl Shared {
     pub fn new() -> Shared {
         Shared {
-            bands: (0..STEMS.len()).map(|_| Arc::new(Mutex::new(vec![0.0f32; BANDS]))).collect(),
             timeline: Arc::new(Mutex::new(Timeline::new())),
             played: Arc::new(AtomicU64::new(0)),
             status: Arc::new(Mutex::new(String::new())),
@@ -378,14 +375,11 @@ impl Session {
         let gen = ui.current.fetch_add(1, Ordering::SeqCst) + 1;
         let current = ui.current.clone();
         let shared = Shared { gen, ..ui };
-        // A new run starts from nothing: no notes, no bands, clock at 0. Notes from the last run stay
+        // A new run starts from nothing: no notes, clock at 0. Notes from the last run stay
         // until this point, so Stop → Save MIDI still works.
         if let Some(mut tl) = shared.live() {
             *tl = Timeline::new();
             shared.played.store(0, Ordering::Relaxed);
-            for b in &shared.bands {
-                lock(b).iter_mut().for_each(|x| *x = 0.0);
-            }
         }
         set_status(&shared, "fetching models…");
         let (s2, k2) = (stop.clone(), kids.clone());
@@ -419,7 +413,6 @@ impl Drop for Session {
 struct Out {
     plays: Plays,
     play: Option<ChildStdin>,
-    ffts: [Fft; 3],
     rings: [Vec<f32>; 3],
     chunk: [Vec<f32>; 3],
     next_chunk: u64,
@@ -466,14 +459,6 @@ impl Out {
         let cap = BP_WINDOW * CH;
         for i in 0..3 {
             let s = stems[i];
-            for f in 0..n {
-                self.ffts[i].push(s[2 * f], s[2 * f + 1]);
-                if let Some(b) = self.ffts[i].take() {
-                    if let Some(_g) = self.shared.live() {
-                        *lock(&self.shared.bands[i]) = b;
-                    }
-                }
-            }
             self.rings[i].extend_from_slice(s);
             if self.rings[i].len() > 2 * cap {
                 let cut = self.rings[i].len() - cap;
@@ -589,7 +574,6 @@ fn session_main(o: &Opts, shared: &Shared, chunks: Option<mpsc::Sender<(u64, [Ve
     let mut out = Out {
         plays: o.plays,
         play,
-        ffts: [Fft::with_rate(RATE as f64), Fft::with_rate(RATE as f64), Fft::with_rate(RATE as f64)],
         rings: Default::default(),
         chunk: Default::default(),
         next_chunk: 0,

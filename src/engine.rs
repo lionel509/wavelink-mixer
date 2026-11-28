@@ -768,6 +768,25 @@ fn spawn_piano() -> Option<(Child, std::process::ChildStdin)> {
     Some((child, stdin))
 }
 
+/// Restart the mixer engine (`full`: the whole PipeWire stack and the engine), as the Restart audio button does;
+/// the hub runs it for a remote window (#91). If PipeWire itself is unresponsive, an engine restart escalates to full.
+/// `own_unit`: in a transient systemd unit, so it outlives the caller's (the hub is wavelink-engine.service itself).
+pub fn restart_cmd(full: bool, own_unit: bool) -> Command {
+    let full_cmd = "systemctl --user restart pipewire.service pipewire-pulse.service wireplumber.service; \
+                    systemctl --user restart wavelink-engine.service wavelink-personal.service";
+    let script = if full {
+        full_cmd.to_string()
+    } else {
+        format!("if timeout 3 pw-cli info 0 >/dev/null 2>&1; then systemctl --user restart wavelink-engine.service; else {full_cmd}; fi")
+    };
+    let mut cmd = Command::new(if own_unit { "systemd-run" } else { "timeout" });
+    if own_unit {
+        cmd.args(["--user", "--collect", "--quiet", "timeout"]);
+    }
+    cmd.args(["60", "sh", "-c", &script]).stdout(Stdio::null()).stderr(Stdio::null());
+    cmd
+}
+
 pub fn run() {
     let conf_dir = crate::config::glib_home().join(".local/state/wavelink-mixer");
     let _ = std::fs::create_dir_all(&conf_dir);
@@ -966,6 +985,17 @@ pub fn run() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hub_restart_runs_outside_the_engine_unit() {
+        // the hub is wavelink-engine.service: as its plain child the script dies with it mid-way (#91 review)
+        let hub = restart_cmd(true, true);
+        assert_eq!(hub.get_program(), "systemd-run");
+        let args: Vec<String> = hub.get_args().map(|a| a.to_string_lossy().into_owned()).collect();
+        assert_eq!(args[..4], ["--user", "--collect", "--quiet", "timeout"]);
+        assert!(args.last().unwrap().contains("wavelink-personal.service"), "{args:?}");
+        assert_eq!(restart_cmd(true, false).get_program(), "timeout", "the window's own button runs it directly");
+    }
 
     #[test]
     fn picks_tell_same_named_apps_apart_and_skip_streams_already_there() {

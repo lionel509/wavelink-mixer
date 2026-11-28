@@ -342,14 +342,23 @@ pub enum Command {
 pub struct Meters {
     pub inputs: Vec<Level>,
     pub buses: Vec<Level>,
+    /// Pre-fader (what each input receives, the window's IN tap). Empty from older hubs.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pre: Vec<Level>,
 }
 
 /// Post-fader level of one input or bus over the last frame, dBFS (-90 = silence).
-#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default)]
 pub struct Level {
     pub id: String,
     pub peak_db: f32,
     pub rms_db: f32,
+    /// Peaks of the left and right channel. None from older hubs (both sides show `peak_db`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lr: Option<[f32; 2]>,
+    /// Spectrum: the window's analyser bands (0..1) as 0..=255. Empty when all zero, and from older hubs (flat bars).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub bands: Vec<u8>,
 }
 
 /// A live PipeWire write from a full window, by node id/serial (what ui.rs did with pw:: locally).
@@ -404,6 +413,8 @@ pub enum ClientMsg {
     SaveConfig { id: u64, base: serde_json::Value, mine: serde_json::Value },
     /// A live PipeWire write from a full window. Answered with `Ack`.
     Pw { id: u64, cmd: PwCmd },
+    /// Restart the engine (`full`: PipeWire too), like the local window's Restart audio button. The connection drops.
+    Restart { full: bool },
 }
 
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
@@ -445,6 +456,8 @@ pub enum ServerMsg {
     Config { config: serde_json::Value },
     /// The graph as a `pw::GraphWire`. Sent only to `full` connections.
     Graph { graph: serde_json::Value },
+    /// The hub's audio-system health (`sysmon::Stats`) every 2 s. Sent only to `full` connections.
+    Stats { stats: serde_json::Value },
 }
 
 impl ClientMsg {
