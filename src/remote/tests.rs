@@ -188,12 +188,15 @@ fn command_saves_applies_and_broadcasts() {
     assert_eq!(d, vec![Delta::Route { input: "spotify".into(), bus: "b2".into(), route: Route { on: true, level_db: -12.0 } }]);
     let (ok, _, _, d) = cmd(&mut a, 3, Command::SetNormalize { input: "game".into(), on: Some(true), target_db: Some(-24.0) });
     assert!(ok);
-    assert_eq!(d, vec![Delta::Normalize { input: "game".into(), on: true, target_db: Some(-24.0) }]);
+    // the hub's normalizer may already move game (#93); its InputGain can only come after this
+    assert_eq!(d[0], Delta::Normalize { input: "game".into(), on: true, target_db: Some(-24.0) });
     let c = Config::peek(&r.cfg).unwrap();
     let game = c.inputs.iter().find(|i| i.id == "game").unwrap();
     assert!(game.normalize);
     // the remote target is the Target slider's field (#92), not the anchored level
     assert_eq!(game.norm_target, Some(-24.0));
+    // N off again, so the hub's moves stay out of the deltas and writes below
+    assert!(cmd(&mut a, 30, Command::SetNormalize { input: "game".into(), on: Some(false), target_db: None }).0);
     let (ok, _, _, d) = cmd(&mut a, 4, Command::SetBusMute { bus: "b1".into(), mute: true });
     assert!(ok);
     assert_eq!(d, vec![Delta::BusMute { bus: "b1".into(), mute: true }]);
