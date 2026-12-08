@@ -1100,6 +1100,19 @@ fn hub_normalizes_with_no_window_connected() {
 }
 
 #[test]
+fn hub_normalizer_does_not_take_idle_time_as_one_step() {
+    // #93 review: N turned on after the pump sat idle (no client, no N) starts fresh: no jump, it settles first
+    let r = rig("normidle");
+    let spotify = || Config::peek(&r.cfg).unwrap().inputs.into_iter().find(|i| i.id == "spotify").unwrap();
+    let g0 = spotify().gain_db;
+    std::thread::sleep(Duration::from_millis(3500)); // longer than norm::SETTLE_S
+    let (mut ws, _) = join(&r);
+    assert!(cmd(&mut ws, 1, Command::SetNormalize { input: "spotify".into(), on: Some(true), target_db: Some(-30.0) }).0);
+    std::thread::sleep(Duration::from_millis(1500));
+    assert_eq!(spotify().gain_db, g0, "auto moved before it heard SETTLE_S of audio");
+}
+
+#[test]
 fn hub_meter_frames_carry_the_normalizer_loudness() {
     // #93: a window or phone shows the hub's "now" (its loudness), only for inputs with N on
     let r = norm_rig("hubnow");
