@@ -1139,3 +1139,103 @@ fn hub_marks_that_it_normalizes_next_to_the_config() {
     let r = rig("normflag");
     assert!(r.cfg.with_file_name("engine-norm").exists());
 }
+
+// ---- #94: Stems runs on the hub for a remote window
+
+fn stems_cfg() -> serde_json::Value {
+    serde_json::json!({"source": "spotify", "engine": "live", "plays": "midi"})
+}
+
+/// The fake hub's stems: clock at `now`, a "live" status and one bass note (A1) still sounding.
+fn fake_stems(r: &Rig, now: f64) -> crate::stems::Shared {
+    let sh = crate::stems::Shared::new();
+    sh.timeline.lock().unwrap().add(1, &[crate::notes::Note { t: now - 0.5, dur: 1.0, pitch: 33, vel: 100 }]);
+    sh.played.store((now * crate::stems::RATE as f64) as u64, std::sync::atomic::Ordering::Relaxed);
+    *sh.status.lock().unwrap() = "live · model 2.0 ms/call".into();
+    *r.fake.stems_shared.lock().unwrap() = Some(sh.clone());
+    sh
+}
+
+fn wait_stems_log(r: &Rig, n: usize) {
+    let t0 = Instant::now();
+    while r.fake.stems.lock().unwrap().len() < n && t0.elapsed() < Duration::from_secs(3) {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(r.fake.stems.lock().unwrap().len(), n);
+}
+
+#[test]
+fn stems_on_runs_on_the_hub_and_streams_notes_to_that_window_only() {
+    let r = rig("stems-on");
+    fake_stems(&r, 10.0);
+    let mut f = connect(&r);
+    hello_full(&mut f);
+    let (mut p, _) = join(&r);
+    send(&mut f, &ClientMsg::Stems { on: true, cfg: stems_cfg() });
+    let t0 = Instant::now();
+    let got = loop {
+        match recv(&mut f) {
+            Some(ServerMsg::Stems { now, status, notes }) => break Some((now, status, notes)),
+            Some(_) if t0.elapsed() < Duration::from_secs(3) => continue,
+            _ => break None,
+        }
+    };
+    let (now, status, notes) = got.expect("no stems frame");
+    assert_eq!((now, status.as_str()), (10.0, "live · model 2.0 ms/call"));
+    assert_eq!(notes[1][0]["pitch"], 33, "{notes}");
+    let log = r.fake.stems.lock().unwrap().clone();
+    assert_eq!(log.iter().map(|c| c.as_ref().map(|c| c.source.clone())).collect::<Vec<_>>(), [Some("spotify".to_string())]);
+    let plain = collect(&mut p, Duration::from_millis(200));
+    assert!(!plain.iter().any(|m| matches!(m, ServerMsg::Stems { .. })), "{plain:?}");
+}
+
+#[test]
+fn stems_save_hands_the_finished_notes_to_the_window_once() {
+    let r = rig("stems-save");
+    let sh = fake_stems(&r, 10.0);
+    {
+        let mut tl = sh.timeline.lock().unwrap();
+        tl.close_all(); // the bass note is final
+        tl.add(2, &[crate::notes::Note { t: 9.8, dur: 0.4, pitch: 60, vel: 80 }]); // still held
+    }
+    let (mut ws, _) = join(&r);
+    send(&mut ws, &ClientMsg::Stems { on: true, cfg: stems_cfg() });
+    let mut saved = || {
+        send(&mut ws, &ClientMsg::StemsSave);
+        loop {
+            match recv_np(&mut ws) {
+                Some(ServerMsg::StemsSaved { notes, held }) => break (notes, held),
+                Some(_) => continue,
+                None => panic!("no stems_saved"),
+            }
+        }
+    };
+    let (notes, held) = saved();
+    assert_eq!((notes[1][0]["pitch"].clone(), notes[2].as_array().map(|v| v.len()), held), (serde_json::json!(33), Some(0), 1), "{notes}");
+    let (notes, held) = saved();
+    assert_eq!((notes, held), (serde_json::json!([[], [], []]), 1), "a second save took the same notes again");
+}
+
+#[test]
+fn stems_stop_on_off_and_when_the_owning_window_leaves() {
+    let r = rig("stems-stop");
+    let (mut a, _) = join(&r);
+    send(&mut a, &ClientMsg::Stems { on: true, cfg: stems_cfg() });
+    send(&mut a, &ClientMsg::Stems { on: false, cfg: serde_json::Value::Null });
+    send(&mut a, &ClientMsg::Stems { on: true, cfg: stems_cfg() });
+    wait_stems_log(&r, 3);
+    // the window reconnects (b) and turns it on again before the hub notices the old connection (a) is gone
+    let (mut b, _) = join(&r);
+    send(&mut b, &ClientMsg::Stems { on: true, cfg: stems_cfg() });
+    wait_stems_log(&r, 4);
+    let _ = a.close(None);
+    let _ = a.flush();
+    drop(a);
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(r.fake.stems.lock().unwrap().len(), 4, "the old connection stopped the session its successor owns");
+    let _ = b.close(None);
+    let _ = b.flush();
+    wait_stems_log(&r, 5);
+    let log: Vec<bool> = r.fake.stems.lock().unwrap().iter().map(|s| s.is_some()).collect();
+    assert_eq!(log, [true, false, true, true, false]);
+}

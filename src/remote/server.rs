@@ -111,6 +111,8 @@ struct Inner {
     token_gen: AtomicU64,
     token: Mutex<Token>,
     clock: Instant,
+    /// The connection that turned the stems session on (#94), 0 = none: it gets the notes, and its leaving stops it.
+    stems_owner: AtomicU64,
 }
 
 /// A running server; dropping it stops the accept loops and the pumps (client threads end with their sockets).
@@ -305,6 +307,7 @@ pub fn serve(opts: Opts, backend: Arc<dyn Backend>) -> std::io::Result<Running> 
         token_gen: AtomicU64::new(0),
         token: Mutex::new(token),
         clock: Instant::now(),
+        stems_owner: AtomicU64::new(0),
     });
     // every address is tried; serve() fails only if none works (127.0.0.1 still comes up when a LAN
     // address is taken). The caller retries the failed ones later (Running::failed).
@@ -990,8 +993,12 @@ impl Inner {
         let who = format!("client {id} ({}, {peer})", sanitize_name(&hello.client));
         eprintln!("wavelink remote: {who} connected");
         let host = hello.host.as_ref().map(|h| (id, h.id.clone()));
-        let r = self.client_loop(&mut ws, &rx, &meters, &who, token_gen, host.as_ref());
+        let r = self.client_loop(&mut ws, &rx, &meters, &who, token_gen, host.as_ref(), id);
         self.lock().clients.retain(|c| c.id != id);
+        if self.stems_owner.compare_exchange(id, 0, Ordering::SeqCst, Ordering::SeqCst).is_ok() {
+            let cfg = self.lock().cfg.clone();
+            self.backend.stems(&cfg, None);
+        }
         if let Some((_, hid)) = &host {
             self.host_left(id, hid);
         }
@@ -1001,9 +1008,11 @@ impl Inner {
         r
     }
 
-    fn client_loop(&self, ws: &mut tungstenite::WebSocket<TcpStream>, rx: &mpsc::Receiver<Arc<str>>, meters: &AtomicBool, who: &str, token_gen: u64, host: Option<&(u64, String)>) -> Result<(), String> {
+    #[allow(clippy::too_many_arguments)]
+    fn client_loop(&self, ws: &mut tungstenite::WebSocket<TcpStream>, rx: &mpsc::Receiver<Arc<str>>, meters: &AtomicBool, who: &str, token_gen: u64, host: Option<&(u64, String)>, id: u64) -> Result<(), String> {
         ws.get_ref().set_read_timeout(Some(Duration::from_millis(15))).map_err(|e| e.to_string())?;
         let mut heard = Instant::now();
+        let mut stems_sent = Instant::now();
         // this connection's unlocks: bus -> expiry. Gone with the connection.
         let mut unlocks: HashMap<String, Instant> = HashMap::new();
         let result = loop {
@@ -1035,7 +1044,7 @@ impl Inner {
                             let live = |b: &str| unlocks.get(b).is_some_and(|t| *t > Instant::now());
                             Some(self.command(id, &cmd, &live))
                         }
-                        Ok(ClientMsg::SaveConfig { .. } | ClientMsg::Pw { .. } | ClientMsg::Restart { .. }) if self.token_gen.load(Ordering::SeqCst) != token_gen => {
+                        Ok(ClientMsg::SaveConfig { .. } | ClientMsg::Pw { .. } | ClientMsg::Restart { .. } | ClientMsg::Stems { .. } | ClientMsg::StemsSave) if self.token_gen.load(Ordering::SeqCst) != token_gen => {
                             break Err("token rotated".into());
                         }
                         Ok(ClientMsg::SaveConfig { id, base, mine }) => {
@@ -1051,6 +1060,14 @@ impl Inner {
                             self.backend.restart(full);
                             None
                         }
+                        Ok(ClientMsg::Stems { on, cfg }) => {
+                            eprintln!("wavelink remote: {who} turns stems {}", if on { "on" } else { "off" });
+                            let core_cfg = self.lock().cfg.clone();
+                            self.backend.stems(&core_cfg, on.then(|| serde_json::from_value(cfg).unwrap_or_default()));
+                            self.stems_owner.store(if on { id } else { 0 }, Ordering::SeqCst);
+                            None
+                        }
+                        Ok(ClientMsg::StemsSave) => Some(self.stems_saved()),
                         Ok(ClientMsg::Subscribe { meters: on }) => {
                             meters.store(on, Ordering::Relaxed);
                             None
@@ -1078,6 +1095,12 @@ impl Inner {
                     Err(TryRecvError::Disconnected) => return Err("dropped (stalled)".into()),
                 }
             }
+            if self.stems_owner.load(Ordering::Relaxed) == id && stems_sent.elapsed() >= Duration::from_millis(1000 / p::METER_FPS as u64) {
+                stems_sent = Instant::now();
+                if let Some(m) = self.stems_frame() {
+                    ws.write(Message::text(m.to_json())).map_err(|e| e.to_string())?;
+                }
+            }
             match ws.flush() {
                 Ok(()) => {}
                 Err(e) if io_timeout(&e) => {}
@@ -1091,6 +1114,27 @@ impl Inner {
             eprintln!("wavelink remote: {who}: unlock of bus {b} cleared (disconnect)");
         }
         result
+    }
+
+    /// The hub's stems for the window that runs them (#94): clock, status and the last 1.5 s of notes (what its overlay draws).
+    fn stems_frame(&self) -> Option<ServerMsg> {
+        let (sh, _) = self.backend.stems_shared()?;
+        let now = sh.now();
+        let notes: Vec<Vec<crate::notes::Note>> = {
+            let tl = sh.timeline.lock().unwrap_or_else(|e| e.into_inner());
+            (0..3).map(|i| tl.window(i, now - 1.5, now)).collect()
+        };
+        let status = sh.status.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        Some(ServerMsg::Stems { now, status, notes: serde_json::to_value(notes).ok()? })
+    }
+
+    /// A Save MIDI from a remote window: the notes the local Save would write, taken off the hub (#94).
+    fn stems_saved(&self) -> ServerMsg {
+        let (tracks, held) = match self.backend.stems_shared() {
+            Some((sh, running)) => crate::notes::take_for_save(&mut sh.timeline.lock().unwrap_or_else(|e| e.into_inner()), running),
+            None => Default::default(),
+        };
+        ServerMsg::StemsSaved { notes: serde_json::to_value(tracks).unwrap_or_default(), held }
     }
 
     /// A host connection registers (or re-registers) its output; the newest registration owns the host.

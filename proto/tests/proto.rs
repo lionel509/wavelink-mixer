@@ -393,3 +393,15 @@ fn restart_and_stats_round_trip() {
     rt_client(ClientMsg::Restart { full: true });
     rt_server(ServerMsg::Stats { stats: serde_json::json!({"cpu": 4.0, "rate": 48000}) });
 }
+
+// ---- #94: Stems runs on the hub for a remote window
+
+#[test]
+fn stems_messages_round_trip() {
+    rt_client(ClientMsg::Stems { on: true, cfg: serde_json::json!({"source": "spotify", "engine": "live", "plays": "midi"}) });
+    rt_client(ClientMsg::Stems { on: false, cfg: serde_json::Value::Null });
+    rt_client(ClientMsg::StemsSave);
+    assert_eq!(ClientMsg::from_json(r#"{"type":"stems","on":false}"#).unwrap(), ClientMsg::Stems { on: false, cfg: serde_json::Value::Null }, "off needs no settings");
+    rt_server(ServerMsg::Stems { now: 12.5, status: "live · model 2.0 ms/call".into(), notes: serde_json::json!([[], [{"t": 12.0, "dur": 0.5, "pitch": 33, "vel": 90}], []]) });
+    rt_server(ServerMsg::StemsSaved { notes: serde_json::json!([[], [], [{"t": 1.0, "dur": 1.0, "pitch": 60, "vel": 80}]]), held: 2 });
+}
