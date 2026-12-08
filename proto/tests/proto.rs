@@ -375,7 +375,7 @@ fn level_lr_bands_and_pre_default_for_an_older_hub() {
         }
         m => panic!("{m:?}"),
     }
-    let l = Level { id: "spotify".into(), peak_db: -6.0, rms_db: -12.0, lr: Some([-6.0, -20.0]), bands: vec![0, 128, 255] };
+    let l = Level { id: "spotify".into(), peak_db: -6.0, rms_db: -12.0, lr: Some([-6.0, -20.0]), bands: vec![0, 128, 255], now_db: None };
     rt_server(ServerMsg::Meters { meters: Meters { inputs: vec![l.clone()], buses: vec![], pre: vec![l] } });
 }
 

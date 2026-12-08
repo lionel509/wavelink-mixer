@@ -417,7 +417,7 @@ impl Remote {
                 }
                 if ui
                     .add(egui::Button::new(RichText::new("N").strong()).fill(if inp.normalize { Color32::from_rgb(60, 140, 230) } else { Color32::from_gray(45) }))
-                    .on_hover_text("Auto-normalize (runs in the mixer window on the PC)")
+                    .on_hover_text("Auto-normalize (runs on the PC)")
                     .clicked()
                 {
                     self.send(Command::SetNormalize { input: inp.id.clone(), on: Some(!inp.normalize), target_db: None });

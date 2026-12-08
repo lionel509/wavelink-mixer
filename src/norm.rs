@@ -42,6 +42,11 @@ pub struct Channel {
 /// Range of the Target slider (#28), dBFS short-term loudness: the remote protocol's, so a phone and the slider agree (#92).
 pub use wavelink_proto::{NORM_TARGET_MAX_DB as TARGET_MAX_DB, NORM_TARGET_MIN_DB as TARGET_MIN_DB};
 
+/// Next to config.json while the engine's hub runs auto-normalize (#93): a local window that sees it leaves N to the engine.
+pub fn engine_flag(cfg: &std::path::Path) -> std::path::PathBuf {
+    cfg.with_file_name("engine-norm")
+}
+
 impl Channel {
     /// A channel he never touched: aims at TARGET_DB with auto's full range around 0 dB.
     pub fn untouched(gain_db: f64) -> Channel {

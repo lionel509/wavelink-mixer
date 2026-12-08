@@ -7,7 +7,9 @@ use crate::pw::{self, Graph, GraphWire, Side};
 use std::cell::RefCell;
 use std::path::PathBuf;
 use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::Arc;
 use std::time::Duration;
 use wavelink_proto::{ClientMsg, Meters, PwCmd, ServerMsg};
 
@@ -71,12 +73,18 @@ pub trait Mixer: 'static {
 pub struct LocalMixer {
     link: Option<Conn>,
     graph_rx: Receiver<Graph>,
+    /// The engine's hub runs auto-normalize (#93): this window leaves N to it. Re-read with each graph poll.
+    engine_norm: Arc<AtomicBool>,
 }
 
 impl LocalMixer {
     pub fn new(link: Option<Conn>) -> Rc<Self> {
         let (tx, graph_rx) = mpsc::channel::<Graph>();
+        let flag = crate::norm::engine_flag(&Config::path());
+        let engine_norm = Arc::new(AtomicBool::new(flag.exists()));
+        let en = engine_norm.clone();
         std::thread::spawn(move || loop {
+            en.store(flag.exists(), Ordering::Relaxed);
             if let Some(g) = Graph::read() {
                 if tx.send(g).is_err() {
                     break;
@@ -84,13 +92,16 @@ impl LocalMixer {
             }
             std::thread::sleep(Duration::from_millis(500));
         });
-        Rc::new(LocalMixer { link, graph_rx })
+        Rc::new(LocalMixer { link, graph_rx, engine_norm })
     }
 }
 
 impl Mixer for LocalMixer {
     fn is_local(&self) -> bool {
         true
+    }
+    fn locals(&self) -> Locals {
+        Locals { norm: !self.engine_norm.load(Ordering::Relaxed), ..Locals::for_mixer(true) }
     }
     fn title_suffix(&self) -> String {
         String::new()

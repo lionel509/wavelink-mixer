@@ -322,6 +322,7 @@ pub fn serve(opts: Opts, backend: Arc<dyn Backend>) -> std::io::Result<Running> 
         }
     }
     let Some(addr) = addr else { return Err(last_err.unwrap()) };
+    let _ = std::fs::write(crate::norm::engine_flag(&inner.opts.cfg_path), ""); // the meter pump normalizes from here on
     let run = Running { addr, inner: inner.clone(), failed };
     {
         let inner = inner.clone();
@@ -340,15 +341,18 @@ pub fn serve(opts: Opts, backend: Arc<dyn Backend>) -> std::io::Result<Running> 
         let inner = inner.clone();
         std::thread::Builder::new().name("remote-meters".into()).spawn(move || {
             let period = Duration::from_millis(1000 / p::METER_FPS as u64);
-            let mut was_on = false;
+            let (mut was_on, mut chans, mut last) = (false, HashMap::new(), Instant::now());
             while !inner.stop.load(Ordering::SeqCst) {
                 let t0 = Instant::now();
                 let (want, cfg) = {
                     let core = inner.lock();
                     (core.clients.iter().any(|c| c.meters.load(Ordering::Relaxed)), core.cfg.clone())
                 };
-                if want || was_on {
-                    let m = inner.backend.meters(&cfg, want);
+                let norm = cfg.inputs.iter().any(|i| i.normalize);
+                if want || was_on || norm {
+                    let mut m = inner.backend.meters(&cfg, want);
+                    inner.normalize(&mut chans, m.as_mut().map_or(&mut [], |m| &mut m.pre[..]), t0.duration_since(last).as_secs_f64());
+                    last = t0;
                     if let (true, Some(m)) = (want, m) {
                         let msg: Arc<str> = ServerMsg::Meters { meters: m }.to_json().into();
                         let core = inner.lock();
@@ -356,7 +360,7 @@ pub fn serve(opts: Opts, backend: Arc<dyn Backend>) -> std::io::Result<Running> 
                             let _ = c.tx.try_send(msg.clone()); // a full queue just skips a frame
                         }
                     }
-                    was_on = want;
+                    was_on = want || norm;
                 }
                 std::thread::sleep(period.saturating_sub(t0.elapsed()));
             }
@@ -558,6 +562,65 @@ impl Inner {
                 let st = ServerMsg::State { state: core.state.clone() };
                 Self::broadcast(core, &st);
             }
+        }
+    }
+
+    /// Auto-normalize on the hub (#93), so N works with no window open: each input's channel steps on its
+    /// pre-fader level (`pre`; a missing one is silence). A gain that isn't the one auto last wrote is his
+    /// move, whoever saved it. Auto's gain goes to config.json and the live strip, its loudness onto the frame.
+    // ponytail: config.json is written per auto move (at most 4/s per moving input, quiet once settled);
+    // keep auto gains in memory and save once a minute (the window's W8) if the writes ever matter
+    fn normalize(&self, chans: &mut HashMap<String, (crate::norm::Channel, Option<f64>)>, pre: &mut [p::Level], dt: f64) {
+        let mut core = self.lock();
+        chans.retain(|id, _| core.cfg.inputs.iter().any(|i| &i.id == id));
+        let mut save: Vec<(String, f64, Option<f64>)> = vec![]; // (input, gain auto saw, its new gain)
+        for i in &core.cfg.inputs {
+            let (c, seen) = chans.entry(i.id.clone()).or_insert_with(|| (crate::norm::Channel::resume(i.gain_db, i.norm_base, i.norm_out), None));
+            if i.norm_target != *seen {
+                *seen = i.norm_target;
+                if let Some(t) = i.norm_target {
+                    c.set_target(t);
+                }
+            }
+            let his = i.gain_db != c.emitted;
+            if his {
+                c.manual(i.gain_db);
+            }
+            if !i.normalize {
+                c.pause();
+                continue;
+            }
+            let l = pre.iter_mut().find(|l| l.id == i.id);
+            let was = c.pending;
+            let g = c.step(l.as_ref().map_or(f64::NEG_INFINITY, |l| l.rms_db as f64), dt);
+            if let Some(l) = l {
+                l.now_db = c.loud_db().map(|d| d as f32);
+            }
+            if his || g.is_some() || (was && !c.pending) {
+                save.push((i.id.clone(), i.gain_db, g));
+            }
+        }
+        if save.is_empty() {
+            return;
+        }
+        let _flock = config::lock_config(&self.opts.cfg_path);
+        self.sync_disk(&mut core);
+        let mut cfg = core.cfg.clone();
+        let mut moved = vec![];
+        for (id, saw, g) in save {
+            let (Some(i), Some((c, _))) = (cfg.inputs.iter_mut().find(|i| i.id == id), chans.get(&id)) else { continue };
+            (i.norm_base, i.norm_out) = c.saved();
+            // a move he saved since this tick read the config wins; the next tick takes it as his
+            if let Some(g) = g.filter(|_| i.gain_db == saw) {
+                i.gain_db = g;
+                moved.push(p::Command::SetInputGain { input: id, db: g });
+            }
+        }
+        if cfg != core.cfg && cfg.save_to(&self.opts.cfg_path) {
+            for m in &moved {
+                self.backend.apply(&cfg, m);
+            }
+            self.publish(&mut core, cfg);
         }
     }
 

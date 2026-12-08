@@ -809,6 +809,7 @@ pub fn run() {
     let mut last_quantum: Option<u32> = None;
     let mut picked_seen = std::collections::HashSet::new();
     eprintln!("wavelink engine: config {}", Config::path().display());
+    let _ = std::fs::remove_file(crate::norm::engine_flag(&Config::path())); // the hub sets it again if it comes up (#93)
     crate::remote::start(); // LAN control server on its own threads (#26)
 
     loop {
