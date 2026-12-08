@@ -349,10 +349,11 @@ pub fn serve(opts: Opts, backend: Arc<dyn Backend>) -> std::io::Result<Running> 
                     (core.clients.iter().any(|c| c.meters.load(Ordering::Relaxed)), core.cfg.clone())
                 };
                 let norm = cfg.inputs.iter().any(|i| i.normalize);
+                let dt = t0.duration_since(last).as_secs_f64(); // every tick, so an idle stretch is never one step
+                last = t0;
                 if want || was_on || norm {
                     let mut m = inner.backend.meters(&cfg, want);
-                    inner.normalize(&mut chans, m.as_mut().map_or(&mut [], |m| &mut m.pre[..]), t0.duration_since(last).as_secs_f64());
-                    last = t0;
+                    inner.normalize(&mut chans, m.as_mut().map_or(&mut [], |m| &mut m.pre[..]), dt);
                     if let (true, Some(m)) = (want, m) {
                         let msg: Arc<str> = ServerMsg::Meters { meters: m }.to_json().into();
                         let core = inner.lock();

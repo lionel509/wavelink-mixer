@@ -1101,15 +1101,16 @@ fn hub_normalizes_with_no_window_connected() {
 
 #[test]
 fn hub_normalizer_does_not_take_idle_time_as_one_step() {
-    // #93 review: N turned on after the pump sat idle (no client, no N) starts fresh: no jump, it settles first
+    // #93 review: N turned on after the pump sat idle (no client, no N) moves at its attack rate, not in one jump
     let r = rig("normidle");
     let spotify = || Config::peek(&r.cfg).unwrap().inputs.into_iter().find(|i| i.id == "spotify").unwrap();
     let g0 = spotify().gain_db;
     std::thread::sleep(Duration::from_millis(3500)); // longer than norm::SETTLE_S
     let (mut ws, _) = join(&r);
     assert!(cmd(&mut ws, 1, Command::SetNormalize { input: "spotify".into(), on: Some(true), target_db: Some(-30.0) }).0);
-    std::thread::sleep(Duration::from_millis(1500));
-    assert_eq!(spotify().gain_db, g0, "auto moved before it heard SETTLE_S of audio");
+    std::thread::sleep(Duration::from_millis(500));
+    let g = spotify().gain_db;
+    assert!(g < g0 && g > g0 - 3.0, "gain {g}: 0.5 s at norm::ATTACK_DB_S is at most 2 dB");
 }
 
 #[test]
