@@ -375,8 +375,17 @@ fn level_lr_bands_and_pre_default_for_an_older_hub() {
         }
         m => panic!("{m:?}"),
     }
-    let l = Level { id: "spotify".into(), peak_db: -6.0, rms_db: -12.0, lr: Some([-6.0, -20.0]), bands: vec![0, 128, 255] };
+    let l = Level { id: "spotify".into(), peak_db: -6.0, rms_db: -12.0, lr: Some([-6.0, -20.0]), bands: vec![0, 128, 255], now_db: None };
     rt_server(ServerMsg::Meters { meters: Meters { inputs: vec![l.clone()], buses: vec![], pre: vec![l] } });
+}
+
+#[test]
+fn level_now_db_round_trips_and_defaults_for_an_older_hub() {
+    // #93: the hub's normalizer loudness on a pre level; an older hub sends none
+    let l: Level = serde_json::from_str(r#"{"id":"spotify","peak_db":-6.0,"rms_db":-12.0,"now_db":-20.5}"#).unwrap();
+    assert_eq!(serde_json::to_value(&l).unwrap()["now_db"], serde_json::json!(-20.5));
+    let old: Level = serde_json::from_str(r#"{"id":"spotify","peak_db":-6.0,"rms_db":-12.0}"#).unwrap();
+    assert!(serde_json::to_value(&old).unwrap().get("now_db").is_none(), "None is left out");
 }
 
 #[test]

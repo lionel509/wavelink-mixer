@@ -359,6 +359,9 @@ pub struct Level {
     /// Spectrum: the window's analyser bands (0..1) as 0..=255. Empty when all zero, and from older hubs (flat bars).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub bands: Vec<u8>,
+    /// On `pre` levels: auto-normalize's short-term loudness (dBFS, the window's "now") while the hub normalizes this input (#93).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub now_db: Option<f32>,
 }
 
 /// A live PipeWire write from a full window, by node id/serial (what ui.rs did with pw:: locally).
