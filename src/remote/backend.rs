@@ -1,6 +1,8 @@
 //! The "apply to the live graph" layer behind a trait, so the server runs in tests without PipeWire.
 use crate::config::{db_to_vol, names, Config, InputKind};
 use crate::pw::{self, Graph};
+use crate::stemcfg::StemsCfg;
+use crate::stems::{Session, Shared};
 use std::collections::HashMap;
 use std::io::Read;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -11,8 +13,9 @@ use wavelink_proto as p;
 pub trait Backend: Send + Sync + 'static {
     /// Push one applied command into the graph; `cfg` is the config after the change.
     fn apply(&self, cfg: &Config, cmd: &p::Command);
-    /// Called ~15 times a second while at least one client wants meters (`want` = true), and once with
-    /// false when the last one leaves. Returns the levels since the previous call.
+    /// Called ~15 times a second while at least one client wants meters (`want` = true) or an input has N on
+    /// (then, with `want` false, only those inputs' pre taps run: the hub's auto-normalize, #93), and once
+    /// more when that ends. Returns the levels since the previous call.
     fn meters(&self, cfg: &Config, want: bool) -> Option<p::Meters>;
     /// Whether the node's props say it is an AirPlay/RAOP sink (#35), whatever its name.
     fn node_is_raop(&self, _node: &str) -> bool {
@@ -37,6 +40,12 @@ pub trait Backend: Send + Sync + 'static {
     }
     /// Restart the engine (`full`: PipeWire too) for a remote window's Restart audio button.
     fn restart(&self, _full: bool) {}
+    /// Start (`set`: a remote window's stems settings) or stop (None) the hub's stems session (#94).
+    fn stems(&self, _cfg: &Config, _set: Option<StemsCfg>) {}
+    /// The hub's stems notes, clock and status, and whether a session runs. None = no stems here.
+    fn stems_shared(&self) -> Option<(Shared, bool)> {
+        None
+    }
 }
 
 /// The real thing: wpctl/pw-cli on the same nodes the GUI drives, meters from pw-record taps.
@@ -44,11 +53,13 @@ pub struct PwBackend {
     graph: Mutex<(Instant, Option<Graph>)>,
     taps: Mutex<Taps>,
     stats: Mutex<Option<std::sync::mpsc::Receiver<crate::sysmon::Stats>>>,
+    /// The stems session a remote window runs here (#94), and the notes it shares.
+    stems: Mutex<(Shared, Option<Session>)>,
 }
 
 impl Default for PwBackend {
     fn default() -> Self {
-        PwBackend { graph: Mutex::new((Instant::now() - Duration::from_secs(60), None)), taps: Mutex::new(Taps::default()), stats: Mutex::new(None) }
+        PwBackend { graph: Mutex::new((Instant::now() - Duration::from_secs(60), None)), taps: Mutex::new(Taps::default()), stats: Mutex::new(None), stems: Mutex::new((Shared::new(), None)) }
     }
 }
 
@@ -145,6 +156,21 @@ impl Backend for PwBackend {
         }
     }
 
+    fn stems(&self, cfg: &Config, set: Option<StemsCfg>) {
+        let mut s = self.stems.lock().unwrap_or_else(|e| e.into_inner());
+        s.1 = None; // dropping the old session stops it
+        let Some(want) = set else { return };
+        let src = crate::stemcfg::resolve(cfg, &want.source);
+        if let Some(inp) = cfg.inputs.iter().find(|i| Some(&i.id) == src.as_ref()) {
+            s.1 = Some(Session::start(crate::stemcfg::opts(inp, &want), s.0.clone(), None));
+        }
+    }
+
+    fn stems_shared(&self) -> Option<(Shared, bool)> {
+        let s = self.stems.lock().unwrap_or_else(|e| e.into_inner());
+        Some((s.0.clone(), s.1.is_some()))
+    }
+
     fn apply(&self, cfg: &Config, cmd: &p::Command) {
         match cmd {
             // scaffold (U2 todo): host commands bypass the graph backend
@@ -166,7 +192,7 @@ impl Backend for PwBackend {
                     pw::set_mute(id, !r.on);
                 }
             }
-            // auto-normalize runs in the GUI (it owns the IN meter taps); the flag/target travel through config.json
+            // the flag/target travel through config.json; the server's meter pump normalizes (#93)
             p::Command::SetNormalize { .. } => {}
             // buses: never above the ceiling, including one only the node's props reveal (#35);
             // volume before any unmute, in one ordered child
@@ -192,11 +218,12 @@ impl Backend for PwBackend {
 
     fn meters(&self, cfg: &Config, want: bool) -> Option<p::Meters> {
         let mut t = self.taps.lock().unwrap_or_else(|e| e.into_inner());
-        if !want {
+        let norm = |id: &str| cfg.inputs.iter().any(|i| i.id == id && i.normalize);
+        let keys: Vec<TapKey> = tap_keys(cfg).into_iter().filter(|k| want || (k.0 == "pre" && norm(&k.1))).collect();
+        if keys.is_empty() {
             t.stop();
             return None;
         }
-        let keys = tap_keys(cfg);
         if t.keys != keys {
             t.stop();
             t.taps = keys.iter().filter_map(|k| Some((k.0, k.1.clone(), Tap::spawn(k)?))).collect();
@@ -325,7 +352,7 @@ impl Cells {
         *a = (0.0, 0);
         let bands: Vec<u8> = self.bands.lock().unwrap_or_else(|e| e.into_inner()).iter().map(|b| (b * 255.0).round() as u8).collect();
         let bands = if bands.iter().all(|&b| b == 0) { vec![] } else { bands };
-        p::Level { id: id.into(), peak_db: lr[0].max(lr[1]), rms_db: db(rms) as f32, lr: Some(lr), bands }
+        p::Level { id: id.into(), peak_db: lr[0].max(lr[1]), rms_db: db(rms) as f32, lr: Some(lr), bands, now_db: None }
     }
 }
 
@@ -378,6 +405,9 @@ pub struct FakeBackend {
     pub pw_log: Mutex<Vec<p::PwCmd>>,
     pub stats: Mutex<Option<serde_json::Value>>,
     pub restarts: Mutex<Vec<bool>>,
+    /// every stems start (Some) and stop (None), and the notes tests put in
+    pub stems: Mutex<Vec<Option<StemsCfg>>>,
+    pub stems_shared: Mutex<Option<Shared>>,
 }
 
 impl Backend for FakeBackend {
@@ -396,6 +426,13 @@ impl Backend for FakeBackend {
     fn restart(&self, full: bool) {
         self.restarts.lock().unwrap().push(full);
     }
+    fn stems(&self, _cfg: &Config, set: Option<StemsCfg>) {
+        self.stems.lock().unwrap().push(set);
+    }
+    fn stems_shared(&self) -> Option<(Shared, bool)> {
+        let on = matches!(self.stems.lock().unwrap().last(), Some(Some(_)));
+        self.stems_shared.lock().unwrap().clone().map(|s| (s, on))
+    }
     fn node_is_raop(&self, node: &str) -> bool {
         self.raop_nodes.lock().unwrap().iter().any(|n| n == node)
     }
@@ -403,13 +440,14 @@ impl Backend for FakeBackend {
         self.applied.lock().unwrap().push(cmd.clone());
     }
     fn meters(&self, cfg: &Config, want: bool) -> Option<p::Meters> {
-        if !want {
+        if !want && !cfg.inputs.iter().any(|i| i.normalize) {
             self.stopped.fetch_add(1, Ordering::SeqCst);
             return None;
         }
         let n = self.meter_calls.fetch_add(1, Ordering::SeqCst);
         let lv = |id: &str| p::Level { id: id.into(), peak_db: -6.0 - (n % 10) as f32, rms_db: -20.0, ..Default::default() };
-        Some(p::Meters { inputs: cfg.inputs.iter().map(|i| lv(&i.id)).collect(), buses: cfg.buses.iter().map(|b| lv(&b.id)).collect(), pre: vec![] })
+        let ins = || cfg.inputs.iter().map(|i| lv(&i.id)).collect();
+        Some(p::Meters { inputs: ins(), buses: cfg.buses.iter().map(|b| lv(&b.id)).collect(), pre: ins() })
     }
 }
 

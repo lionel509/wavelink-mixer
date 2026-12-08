@@ -939,7 +939,11 @@ impl App {
     }
 
     /// Copy one input's normalize state (his position, his anchored level) into the config so a restart resumes it (#7).
+    /// Only the window that normalizes does; otherwise the engine owns that state (#93).
     fn norm_store(&self, id: &str) {
+        if !self.mixer.locals().norm {
+            return;
+        }
         let Some((b, o)) = self.norm.borrow().get(id).map(|c| c.saved()) else { return };
         if let Some(i) = self.cfg.borrow_mut().inputs.iter_mut().find(|i| i.id == id) {
             i.norm_base = b;
@@ -1823,12 +1827,18 @@ impl App {
                         }
                     }
                 }
-                let on = app.mixer.locals().norm && app.cfg.borrow().inputs.iter().any(|i| i.id == id2 && i.normalize);
-                let (g, anchored) = match app.norm.borrow_mut().get_mut(&id2) {
-                    Some(c) if on => {
+                // N on: every window measures the loudness (its "now"), only the one that normalizes moves the
+                // fader; otherwise the engine does (#93) and the channel shows its gain and target from config
+                let mine = app.mixer.locals().norm;
+                let inp = app.cfg.borrow().inputs.iter().find(|i| i.id == id2 && i.normalize).map(|i| (i.gain_db, i.norm_target.or(i.norm_out)));
+                let (g, anchored) = match (app.norm.borrow_mut().get_mut(&id2), inp) {
+                    (Some(c), Some((gain, t))) => {
+                        if !mine {
+                            (c.gain, c.emitted, c.out) = (gain, gain, t.unwrap_or(crate::norm::TARGET_DB));
+                        }
                         let was = c.pending;
                         let g = c.step(pre.get().1, dt);
-                        (g, was && !c.pending)
+                        (g.filter(|_| mine), mine && was && !c.pending)
                     }
                     _ => (None, false),
                 };
@@ -2443,6 +2453,10 @@ impl App {
                     self.apply_host_delta(d);
                 }
             }
+            crate::link::Event::Msg(wavelink_proto::ServerMsg::Stems { now, status, notes }) => stems_view::mirror(&self.stems.shared, now, status, notes),
+            crate::link::Event::Msg(wavelink_proto::ServerMsg::StemsSaved { notes, held }) => stems_view::hub_saved(self, notes, held),
+            crate::link::Event::Msg(wavelink_proto::ServerMsg::Error { message, .. }) => stems_view::hub_error(self, &message),
+            crate::link::Event::Connected { .. } => stems_view::reconnected(self),
             _ => {}
         }
     }
@@ -3486,7 +3500,7 @@ mod tests {
         let m = meter("meter_x", None, None, None, Rc::new(Cell::new(Side::Stereo)), false).unwrap();
         let mut bands = vec![0u8; crate::dash::BANDS];
         bands[100] = 255;
-        m.feed(&Level { id: "x".into(), peak_db: -6.0, rms_db: -12.0, lr: Some([-6.0, -20.0]), bands });
+        m.feed(&Level { id: "x".into(), peak_db: -6.0, rms_db: -12.0, lr: Some([-6.0, -20.0]), bands, now_db: None });
         m.tick(0.03);
         assert_eq!((m.last[0].get(), m.last[1].get()), (-6.0, -20.0));
         assert_eq!(m.out.get(), (-6.0, -12.0));

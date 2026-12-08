@@ -375,12 +375,33 @@ fn level_lr_bands_and_pre_default_for_an_older_hub() {
         }
         m => panic!("{m:?}"),
     }
-    let l = Level { id: "spotify".into(), peak_db: -6.0, rms_db: -12.0, lr: Some([-6.0, -20.0]), bands: vec![0, 128, 255] };
+    let l = Level { id: "spotify".into(), peak_db: -6.0, rms_db: -12.0, lr: Some([-6.0, -20.0]), bands: vec![0, 128, 255], now_db: None };
     rt_server(ServerMsg::Meters { meters: Meters { inputs: vec![l.clone()], buses: vec![], pre: vec![l] } });
+}
+
+#[test]
+fn level_now_db_round_trips_and_defaults_for_an_older_hub() {
+    // #93: the hub's normalizer loudness on a pre level; an older hub sends none
+    let l: Level = serde_json::from_str(r#"{"id":"spotify","peak_db":-6.0,"rms_db":-12.0,"now_db":-20.5}"#).unwrap();
+    assert_eq!(serde_json::to_value(&l).unwrap()["now_db"], serde_json::json!(-20.5));
+    let old: Level = serde_json::from_str(r#"{"id":"spotify","peak_db":-6.0,"rms_db":-12.0}"#).unwrap();
+    assert!(serde_json::to_value(&old).unwrap().get("now_db").is_none(), "None is left out");
 }
 
 #[test]
 fn restart_and_stats_round_trip() {
     rt_client(ClientMsg::Restart { full: true });
     rt_server(ServerMsg::Stats { stats: serde_json::json!({"cpu": 4.0, "rate": 48000}) });
+}
+
+// ---- #94: Stems runs on the hub for a remote window
+
+#[test]
+fn stems_messages_round_trip() {
+    rt_client(ClientMsg::Stems { on: true, cfg: serde_json::json!({"source": "spotify", "engine": "live", "plays": "midi"}) });
+    rt_client(ClientMsg::Stems { on: false, cfg: serde_json::Value::Null });
+    rt_client(ClientMsg::StemsSave);
+    assert_eq!(ClientMsg::from_json(r#"{"type":"stems","on":false}"#).unwrap(), ClientMsg::Stems { on: false, cfg: serde_json::Value::Null }, "off needs no settings");
+    rt_server(ServerMsg::Stems { now: 12.5, status: "live · model 2.0 ms/call".into(), notes: serde_json::json!([[], [{"t": 12.0, "dur": 0.5, "pitch": 33, "vel": 90}], []]) });
+    rt_server(ServerMsg::StemsSaved { notes: serde_json::json!([[], [], [{"t": 1.0, "dur": 1.0, "pitch": 60, "vel": 80}]]), held: 2 });
 }

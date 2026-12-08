@@ -359,6 +359,9 @@ pub struct Level {
     /// Spectrum: the window's analyser bands (0..1) as 0..=255. Empty when all zero, and from older hubs (flat bars).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub bands: Vec<u8>,
+    /// On `pre` levels: auto-normalize's short-term loudness (dBFS, the window's "now") while the hub normalizes this input (#93).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub now_db: Option<f32>,
 }
 
 /// A live PipeWire write from a full window, by node id/serial (what ui.rs did with pw:: locally).
@@ -415,6 +418,15 @@ pub enum ClientMsg {
     Pw { id: u64, cmd: PwCmd },
     /// Restart the engine (`full`: PipeWire too), like the local window's Restart audio button. The connection drops.
     Restart { full: bool },
+    /// Stems on the hub (#94): `on` (re)starts its session on its own capture with `cfg` (the window's stems.json
+    /// settings), off stops it. This connection then gets `ServerMsg::Stems`; its leaving stops the session.
+    Stems {
+        on: bool,
+        #[serde(default)]
+        cfg: serde_json::Value,
+    },
+    /// Hand the hub's finished stems notes to the window, which writes the .mid. Answered with `StemsSaved`.
+    StemsSave,
 }
 
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
@@ -458,6 +470,11 @@ pub enum ServerMsg {
     Graph { graph: serde_json::Value },
     /// The hub's audio-system health (`sysmon::Stats`) every 2 s. Sent only to `full` connections.
     Stats { stats: serde_json::Value },
+    /// The hub's stems session, ~15 per second to the connection that turned it on: its clock (s), status line and
+    /// the last 1.5 s of notes per stem (drums, bass, other; each `{t, dur, pitch, vel}`).
+    Stems { now: f64, status: String, notes: serde_json::Value },
+    /// The finished notes a Save MIDI took off the hub (per stem, as in `Stems`), and how many are still held.
+    StemsSaved { notes: serde_json::Value, held: usize },
 }
 
 impl ClientMsg {

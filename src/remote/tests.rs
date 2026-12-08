@@ -188,12 +188,15 @@ fn command_saves_applies_and_broadcasts() {
     assert_eq!(d, vec![Delta::Route { input: "spotify".into(), bus: "b2".into(), route: Route { on: true, level_db: -12.0 } }]);
     let (ok, _, _, d) = cmd(&mut a, 3, Command::SetNormalize { input: "game".into(), on: Some(true), target_db: Some(-24.0) });
     assert!(ok);
-    assert_eq!(d, vec![Delta::Normalize { input: "game".into(), on: true, target_db: Some(-24.0) }]);
+    // the hub's normalizer may already move game (#93); its InputGain can only come after this
+    assert_eq!(d[0], Delta::Normalize { input: "game".into(), on: true, target_db: Some(-24.0) });
     let c = Config::peek(&r.cfg).unwrap();
     let game = c.inputs.iter().find(|i| i.id == "game").unwrap();
     assert!(game.normalize);
     // the remote target is the Target slider's field (#92), not the anchored level
     assert_eq!(game.norm_target, Some(-24.0));
+    // N off again, so the hub's moves stay out of the deltas and writes below
+    assert!(cmd(&mut a, 30, Command::SetNormalize { input: "game".into(), on: Some(false), target_db: None }).0);
     let (ok, _, _, d) = cmd(&mut a, 4, Command::SetBusMute { bus: "b1".into(), mute: true });
     assert!(ok);
     assert_eq!(d, vec![Delta::BusMute { bus: "b1".into(), mute: true }]);
@@ -1066,4 +1069,173 @@ fn restart_message_reaches_the_backend() {
         std::thread::sleep(Duration::from_millis(20));
     }
     assert_eq!(*r.fake.restarts.lock().unwrap(), [true]);
+}
+
+/// Spotify with N on and Target -30 dBFS: the fake's pre-fader level (-20) is 10 dB too loud.
+fn norm_rig(tag: &str) -> Rig {
+    rig_with(tag, |c| {
+        let i = c.inputs.iter_mut().find(|i| i.id == "spotify").unwrap();
+        i.normalize = true;
+        i.norm_target = Some(-30.0);
+    })
+}
+
+#[test]
+fn hub_normalizes_with_no_window_connected() {
+    // #93: nobody connected, N on: the hub turns the input down toward its Target by itself
+    let r = norm_rig("hubnorm");
+    let spotify = || Config::peek(&r.cfg).unwrap().inputs.into_iter().find(|i| i.id == "spotify").unwrap();
+    let t0 = Instant::now();
+    while spotify().gain_db > -1.0 && t0.elapsed() < Duration::from_secs(3) {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(spotify().gain_db <= -1.0, "gain {}", spotify().gain_db);
+    assert!(r.fake.applied.lock().unwrap().iter().any(|c| matches!(c, Command::SetInputGain { input, db } if input == "spotify" && *db < 0.0)), "the live strip follows");
+    // his move wins: auto holds off and keeps his position
+    let (mut ws, _) = join(&r);
+    assert!(cmd(&mut ws, 1, Command::SetInputGain { input: "spotify".into(), db: -3.0 }).0);
+    std::thread::sleep(Duration::from_secs(1));
+    let s = spotify();
+    assert_eq!((s.gain_db, s.norm_base), (-3.0, Some(-3.0)));
+}
+
+#[test]
+fn hub_normalizer_does_not_take_idle_time_as_one_step() {
+    // #93 review: N turned on after the pump sat idle (no client, no N) moves at its attack rate, not in one jump
+    let r = rig("normidle");
+    let spotify = || Config::peek(&r.cfg).unwrap().inputs.into_iter().find(|i| i.id == "spotify").unwrap();
+    let g0 = spotify().gain_db;
+    std::thread::sleep(Duration::from_millis(3500)); // longer than norm::SETTLE_S
+    let (mut ws, _) = join(&r);
+    assert!(cmd(&mut ws, 1, Command::SetNormalize { input: "spotify".into(), on: Some(true), target_db: Some(-30.0) }).0);
+    std::thread::sleep(Duration::from_millis(500));
+    let g = spotify().gain_db;
+    assert!(g < g0 && g > g0 - 3.0, "gain {g}: 0.5 s at norm::ATTACK_DB_S is at most 2 dB");
+}
+
+#[test]
+fn hub_meter_frames_carry_the_normalizer_loudness() {
+    // #93: a window or phone shows the hub's "now" (its loudness), only for inputs with N on
+    let r = norm_rig("hubnow");
+    let (mut a, _) = join(&r);
+    send(&mut a, &ClientMsg::Subscribe { meters: true });
+    let now = |m: &Meters, id: &str| m.pre.iter().find(|l| l.id == id).map(|l| serde_json::to_value(l).unwrap()["now_db"].as_f64());
+    let t0 = Instant::now();
+    let got = loop {
+        match recv(&mut a) {
+            Some(ServerMsg::Meters { meters }) if now(&meters, "spotify").flatten().is_some() => break Some(meters),
+            Some(_) if t0.elapsed() < Duration::from_secs(3) => continue,
+            _ => break None,
+        }
+    };
+    let m = got.expect("a meter frame with the normalizer's loudness");
+    assert!((now(&m, "spotify").flatten().unwrap() + 20.0).abs() < 0.5, "{:?}", now(&m, "spotify"));
+    assert_eq!(now(&m, "mic"), Some(None), "N off: no loudness");
+}
+
+#[test]
+fn hub_marks_that_it_normalizes_next_to_the_config() {
+    // the bazzite window sees this file and leaves N to the engine: one normalizer at a time (#93)
+    let r = rig("normflag");
+    assert!(r.cfg.with_file_name("engine-norm").exists());
+}
+
+// ---- #94: Stems runs on the hub for a remote window
+
+fn stems_cfg() -> serde_json::Value {
+    serde_json::json!({"source": "spotify", "engine": "live", "plays": "midi"})
+}
+
+/// The fake hub's stems: clock at `now`, a "live" status and one bass note (A1) still sounding.
+fn fake_stems(r: &Rig, now: f64) -> crate::stems::Shared {
+    let sh = crate::stems::Shared::new();
+    sh.timeline.lock().unwrap().add(1, &[crate::notes::Note { t: now - 0.5, dur: 1.0, pitch: 33, vel: 100 }]);
+    sh.played.store((now * crate::stems::RATE as f64) as u64, std::sync::atomic::Ordering::Relaxed);
+    *sh.status.lock().unwrap() = "live · model 2.0 ms/call".into();
+    *r.fake.stems_shared.lock().unwrap() = Some(sh.clone());
+    sh
+}
+
+fn wait_stems_log(r: &Rig, n: usize) {
+    let t0 = Instant::now();
+    while r.fake.stems.lock().unwrap().len() < n && t0.elapsed() < Duration::from_secs(3) {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(r.fake.stems.lock().unwrap().len(), n);
+}
+
+#[test]
+fn stems_on_runs_on_the_hub_and_streams_notes_to_that_window_only() {
+    let r = rig("stems-on");
+    fake_stems(&r, 10.0);
+    let mut f = connect(&r);
+    hello_full(&mut f);
+    let (mut p, _) = join(&r);
+    send(&mut f, &ClientMsg::Stems { on: true, cfg: stems_cfg() });
+    let t0 = Instant::now();
+    let got = loop {
+        match recv(&mut f) {
+            Some(ServerMsg::Stems { now, status, notes }) => break Some((now, status, notes)),
+            Some(_) if t0.elapsed() < Duration::from_secs(3) => continue,
+            _ => break None,
+        }
+    };
+    let (now, status, notes) = got.expect("no stems frame");
+    assert_eq!((now, status.as_str()), (10.0, "live · model 2.0 ms/call"));
+    assert_eq!(notes[1][0]["pitch"], 33, "{notes}");
+    let log = r.fake.stems.lock().unwrap().clone();
+    assert_eq!(log.iter().map(|c| c.as_ref().map(|c| c.source.clone())).collect::<Vec<_>>(), [Some("spotify".to_string())]);
+    let plain = collect(&mut p, Duration::from_millis(200));
+    assert!(!plain.iter().any(|m| matches!(m, ServerMsg::Stems { .. })), "{plain:?}");
+}
+
+#[test]
+fn stems_save_hands_the_finished_notes_to_the_window_once() {
+    let r = rig("stems-save");
+    let sh = fake_stems(&r, 10.0);
+    {
+        let mut tl = sh.timeline.lock().unwrap();
+        tl.close_all(); // the bass note is final
+        tl.add(2, &[crate::notes::Note { t: 9.8, dur: 0.4, pitch: 60, vel: 80 }]); // still held
+    }
+    let (mut ws, _) = join(&r);
+    send(&mut ws, &ClientMsg::Stems { on: true, cfg: stems_cfg() });
+    let mut saved = || {
+        send(&mut ws, &ClientMsg::StemsSave);
+        loop {
+            match recv_np(&mut ws) {
+                Some(ServerMsg::StemsSaved { notes, held }) => break (notes, held),
+                Some(_) => continue,
+                None => panic!("no stems_saved"),
+            }
+        }
+    };
+    let (notes, held) = saved();
+    assert_eq!((notes[1][0]["pitch"].clone(), notes[2].as_array().map(|v| v.len()), held), (serde_json::json!(33), Some(0), 1), "{notes}");
+    let (notes, held) = saved();
+    assert_eq!((notes, held), (serde_json::json!([[], [], []]), 1), "a second save took the same notes again");
+}
+
+#[test]
+fn stems_stop_on_off_and_when_the_owning_window_leaves() {
+    let r = rig("stems-stop");
+    let (mut a, _) = join(&r);
+    send(&mut a, &ClientMsg::Stems { on: true, cfg: stems_cfg() });
+    send(&mut a, &ClientMsg::Stems { on: false, cfg: serde_json::Value::Null });
+    send(&mut a, &ClientMsg::Stems { on: true, cfg: stems_cfg() });
+    wait_stems_log(&r, 3);
+    // the window reconnects (b) and turns it on again before the hub notices the old connection (a) is gone
+    let (mut b, _) = join(&r);
+    send(&mut b, &ClientMsg::Stems { on: true, cfg: stems_cfg() });
+    wait_stems_log(&r, 4);
+    let _ = a.close(None);
+    let _ = a.flush();
+    drop(a);
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(r.fake.stems.lock().unwrap().len(), 4, "the old connection stopped the session its successor owns");
+    let _ = b.close(None);
+    let _ = b.flush();
+    wait_stems_log(&r, 5);
+    let log: Vec<bool> = r.fake.stems.lock().unwrap().iter().map(|s| s.is_some()).collect();
+    assert_eq!(log, [true, false, true, true, false]);
 }
