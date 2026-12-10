@@ -1,0 +1,8 @@
+# Runs presubmit on the home runner when the forge mirror syncs. GitHub ignores .forgejo/.
+on: [push]
+jobs:
+  presubmit:
+    runs-on: presubmit
+    steps:
+      - uses: actions/checkout@v4
+      - run: ci-presubmit
