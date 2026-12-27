@@ -67,14 +67,14 @@ The engine also serves the mixer on the local network so other computers can vie
 
 ### Mac panel (MacBook output)
 
-The Mac can join the mixer as one extra output, the **MacBook** strip. Its fader and mute set the Mac's own system output volume, and changing the volume keys on the Mac shows up on the strip. The strip appears at the end of the OUTPUTS row, on the bazzite window and on the Mac window.
+The Mac can join the mixer as one extra output, the **MacBook** strip. Its fader and mute set the Mac's own system output volume, and changing the volume keys on the Mac shows up on the strip. The strip appears at the end of the OUTPUTS row, on the mixer PC's window and on the Mac window.
 
 - Build the Mac window (needs Homebrew `gtk4 libadwaita`): `cargo build --release`.
-- Connect it once, using the token from the PC: `wavelink-mixer remote-token` on bazzite, then on the Mac `wavelink-mixer remote lionelweng-himalayas.nord --label MacBook --save`. `--save` writes the address, token and label to `~/.config/wavelink-mixer/remote-client.json` (mode 0600) on the Mac only; `config.json` is never touched. Later runs need no arguments.
+- Connect it once, using the token from the PC: `wavelink-mixer remote-token` on the mixer PC, then on the Mac `wavelink-mixer remote <mixer-pc-address> --label MacBook --save`. `--save` writes the address, token and label to `~/.config/wavelink-mixer/remote-client.json` (mode 0600) on the Mac only; `config.json` is never touched. Later runs need no arguments.
 - The Mac window is the only thing that makes the strip live: it reads OFFLINE while the Mac window is closed, and its volume is the Mac's real system volume.
 - Step rule: the engine limits each raise to 25 points per `SetHostVolume` command. A single raise (a click on the fader, a probe) moves the Mac at most 25 points, but a drag sends a command every 40 ms, so it climbs 25 points per step and can reach full in a few hundred ms. Lowering is never limited. The engine clamps every value to 0 to 100.
-- The engine keeps the MacBook only while it runs. After a bazzite restart the strip returns when the Mac window reconnects.
-- Deploy note: bazzite needs the new engine build, `systemctl --user restart wavelink-engine`. An older engine ignores the Mac's registration, so no MacBook strip appears until it is updated.
+- The engine keeps the MacBook only while it runs. After the mixer PC restarts, the strip returns when the Mac window reconnects.
+- Deploy note: the mixer PC needs the new engine build, `systemctl --user restart wavelink-engine`. An older engine ignores the Mac's registration, so no MacBook strip appears until it is updated.
 
 ## Stems models
 Downloaded on first use into `~/.local/share/wavelink/models/`, checked against pinned SHA-256.
